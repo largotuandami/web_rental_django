@@ -4,11 +4,7 @@ import urllib.parse
 from django.http import JsonResponse, HttpResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-import paho.mqtt.publish as publish
 from .models import Bike, Geofence, GeofenceEvent, PaymentLog
-
-MQTT_BROKER = "broker.emqx.io"
-MQTT_PORT = 1883
 
 BANK_ID = "TPB"                  # Mã ngân hàng của bạn
 ACCOUNT_NO = "37312101986"       # Số tài khoản của bạn
@@ -431,29 +427,12 @@ def payment_webhook(request):
                 duration_sec = int((amount / 1000) * 60)
 
             if duration_sec > 0:
-                # 1. Bắn lệnh MQTT xuống ESP32
-                topic = f"bike/{bike.bike_id}/control"
-                payload = json.dumps({"command": "UNLOCK", "duration": duration_sec})
-                #publish.single(topic, payload=payload, hostname=MQTT_BROKER, port=MQTT_PORT)
-                if duration_sec > 0:
-                    bike.pending_command = "UNLOCK"
-                    bike.pending_duration += duration_sec
-                    bike.add_rental_time(duration_sec) # Tự động lưu vào DB
-
-                    PaymentLog.objects.create(
-                        bike=bike, amount=amount, duration_sec=duration_sec, content=content
-                    )
-                    return JsonResponse({"success": True, "bike": bike.bike_id, "added_sec": duration_sec})
-
-                # 2. Cập nhật thời gian vào Database và lưu lịch sử thu tiền
+                bike.pending_command = "UNLOCK"
+                bike.pending_duration += duration_sec
                 bike.add_rental_time(duration_sec)
                 PaymentLog.objects.create(
-                    bike=bike,
-                    amount=amount,
-                    duration_sec=duration_sec,
-                    content=content
+                    bike=bike, amount=amount, duration_sec=duration_sec, content=content
                 )
-
                 return JsonResponse({"success": True, "bike": bike.bike_id, "added_sec": duration_sec})
 
         return JsonResponse({"success": True, "message": "Ignored"})
