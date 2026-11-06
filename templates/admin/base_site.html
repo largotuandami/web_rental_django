@@ -1,5 +1,5 @@
 {% extends "admin/base.html" %}
-{% load i18n static %}
+{% load i18n static l10n %}
 
 {% block title %}{% if subtitle %}{{ subtitle }} | {% endif %}{{ title }} | Rentals Admin{% endblock %}
 
@@ -28,9 +28,9 @@
 {% if latest_geofence_alert %}
 <div class="geofence-alert">
     CANH BAO: {{ latest_geofence_alert.bike.bike_id }} dang o NGOAI VUNG AN TOAN.
-    Toa do: {{ latest_geofence_alert.latitude }}, {{ latest_geofence_alert.longitude }}
+    Toa do: {{ latest_geofence_alert.latitude|unlocalize }}, {{ latest_geofence_alert.longitude|unlocalize }}
     <a href="{% url 'admin:lottery_geofenceevent_changelist' %}">Xem su kien</a>
-    <a target="_blank" rel="noopener" href="https://www.google.com/maps?q={{ latest_geofence_alert.latitude }},{{ latest_geofence_alert.longitude }}">Mo ban do</a>
+    <a target="_blank" rel="noopener" href="https://www.google.com/maps?q={{ latest_geofence_alert.latitude|unlocalize }},{{ latest_geofence_alert.longitude|unlocalize }}">Mo ban do</a>
 </div>
 {% endif %}
 {% endblock %}
