@@ -13,10 +13,23 @@ ACCOUNT_NAME = "DO NGOC TUAN"   # Tên chủ tài khoản
 SEPAY_API_KEY = "Tuan.m12345*"
 
 PRICING = {
-    1000: 60,      # 1.000đ -> 1 phút
-    30000: 1800,   # 30.000đ -> 30 phút
-    60000: 3600,   # 60.000đ -> 60 phút
+    10000: 300,    # 10.000đ -> 5 phút
+    20000: 600,    # 20.000đ -> 10 phút
+    40000: 1200,   # 40.000đ -> 20 phút
+    50000: 1800,   # 50.000đ -> 30 phút
 }
+
+QR_PACKAGES = ((5, 10000), (20, 40000), (30, 50000))
+
+
+def _available_qr_packages(available_minutes):
+    if available_minutes >= 30:
+        return QR_PACKAGES
+    if available_minutes >= 20:
+        return ((10, 20000), (20, 40000))
+    if available_minutes >= 10:
+        return ((10, 20000),)
+    return ()
 
 
 def _bike_code_key(value):
@@ -90,15 +103,19 @@ def rent_bike_view(request, bike_id):
 
     clean_bike_id = bike.bike_id.replace("_", "")
     try:
-        requested_amount = max(0, int(request.GET.get("amount", 30000)))
+        requested_amount = max(0, int(request.GET.get("amount", 10000)))
     except (TypeError, ValueError):
-        requested_amount = 30000
+        requested_amount = 10000
     available_minutes = bike.remaining_daily_minutes()
-    requested_minutes = requested_amount // 1000
-    if requested_minutes <= 0:
-        requested_minutes = 30
-    selected_minutes = min(requested_minutes, available_minutes)
-    amount = selected_minutes * 1000
+    qr_packages = _available_qr_packages(available_minutes)
+    package_amounts = {package_amount for _, package_amount in qr_packages}
+    amount = requested_amount if requested_amount in package_amounts else (
+        qr_packages[0][1] if qr_packages else 0
+    )
+    selected_minutes = next(
+        (minutes for minutes, package_amount in qr_packages if package_amount == amount),
+        0,
+    )
     transfer_content = f"THUEXE {clean_bike_id}"
 
     encoded_content = urllib.parse.quote(transfer_content)
@@ -257,22 +274,16 @@ def rent_bike_view(request, bike_id):
                 <p class="package-label">Bấm chọn gói thời gian:</p>
                 <div class="package-options">
                     {"".join(
-                        f'<a class="btn" href="?amount={minutes * 1000}">{minutes} Phút ({minutes * 1000:,}đ)</a>'
-                        for minutes in (1, 30, 60)
-                        if minutes <= available_minutes
-                    )}
-                    {(
-                        f'<a class="btn" href="?amount={available_minutes * 1000}">Tối đa {available_minutes} Phút ({available_minutes * 1000:,}đ)</a>'
-                        if available_minutes > 0 and available_minutes not in (1, 30, 60)
-                        else ""
+                        f'<a class="btn" href="?amount={package_amount}">{minutes} Phút ({package_amount:,}đ)</a>'
+                        for minutes, package_amount in qr_packages
                     )}
                 </div>
                 {(
                     f'<img class="qr-image" src="{qr_url}" alt="Mã VietQR" />'
                     f'<p class="waiting-message">⏳ Đang chờ thanh toán...'
-                    f'<small>QR này có giá {amount:,}đ, tương ứng {selected_minutes} phút còn khả dụng hôm nay.</small></p>'
+                    f'<small>QR này có giá {amount:,}đ, tương ứng {selected_minutes} phút.</small></p>'
                     if selected_minutes > 0
-                    else '<p class="waiting-message">⚠️ Xe đã hết hạn mức PIN 90 phút hôm nay.<small>Vui lòng quay lại vào ngày mai.</small></p>'
+                    else '<p class="waiting-message">⚠️ Xin lỗi, tạm ngừng phục vụ.<small>Thời gian PIN còn lại dưới 10 phút.</small></p>'
                 )}
             </div>
         </div>
@@ -442,7 +453,7 @@ def payment_webhook(request):
                     {"success": True, "message": "Ignored: bike not found"}
                 )
 
-            duration_sec = PRICING.get(amount, (amount // 1000) * 60)
+            duration_sec = PRICING.get(amount, 0)
 
             if duration_sec > 0:
                 from django.db import transaction

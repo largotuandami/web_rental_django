@@ -1,10 +1,10 @@
 from datetime import timedelta
 
 from django.test import TestCase
-from django.urls import reverse
 from django.utils import timezone
 
 from .models import DAILY_RENTAL_LIMIT_SECONDS, Bike
+from .views import _available_qr_packages
 
 
 class DailyRentalLimitTests(TestCase):
@@ -25,15 +25,8 @@ class DailyRentalLimitTests(TestCase):
 
         self.assertEqual(self.bike.remaining_daily_minutes(), 90)
 
-    def test_qr_amount_is_clamped_to_remaining_minutes(self):
-        self.bike.add_rental_time(60 * 60)
-
-        response = self.client.get(
-            reverse("rent_bike", args=[self.bike.bike_id]),
-            {"amount": 60000},
-        )
-
-        self.assertEqual(response.status_code, 200)
-        body = response.content.decode()
-        self.assertIn("amount=30000", body)
-        self.assertNotIn("amount=60000", body)
+    def test_qr_packages_follow_remaining_daily_minutes(self):
+        self.assertEqual(_available_qr_packages(90), ((5, 10000), (20, 40000), (30, 50000)))
+        self.assertEqual(_available_qr_packages(25), ((10, 20000), (20, 40000)))
+        self.assertEqual(_available_qr_packages(15), ((10, 20000),))
+        self.assertEqual(_available_qr_packages(9), ())

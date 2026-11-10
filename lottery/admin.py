@@ -35,6 +35,7 @@ class BikeAdmin(admin.ModelAdmin):
     )
     actions = [
         'unlock_5_mins', 'unlock_30_mins', 'lock_bikes_now',
+        'reset_daily_rental_time',
         'beep_find_bike', 'silence_find_bike',
         'turn_lights_on', 'turn_lights_off',
     ]
@@ -115,6 +116,20 @@ class BikeAdmin(admin.ModelAdmin):
             bike.pending_duration += added_seconds
             bike.save(update_fields=("pending_command", "pending_duration"))
             self.message_user(request, f"Đã xếp lệnh mở khóa 30 phút cho xe {bike.bike_id}!", messages.SUCCESS)
+
+    @admin.action(description="🔄 Reset hạn mức PIN về 90 phút hôm nay")
+    def reset_daily_rental_time(self, request, queryset):
+        from django.utils import timezone
+
+        updated = queryset.update(
+            daily_rental_date=timezone.localdate(),
+            daily_rental_seconds=0,
+        )
+        self.message_user(
+            request,
+            f"Đã reset hạn mức PIN về 90 phút cho {updated} xe.",
+            messages.SUCCESS,
+        )
 
     @admin.action(description="🔒 KHÓA XE KHẨN CẤP NGAY LẬP TỨC")
     def lock_bikes_now(self, request, queryset):
