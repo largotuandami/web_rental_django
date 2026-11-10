@@ -429,6 +429,7 @@ def payment_webhook(request):
             if duration_sec > 0:
                 bike.pending_command = "UNLOCK"
                 bike.pending_duration += duration_sec
+                bike.light_enabled = True
                 bike.add_rental_time(duration_sec)
                 PaymentLog.objects.create(
                     bike=bike, amount=amount, duration_sec=duration_sec, content=content

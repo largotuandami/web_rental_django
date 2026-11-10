@@ -29,8 +29,11 @@ def send_mqtt_command(bike_id, command, duration=0):
 
 @admin.register(Bike)
 class BikeAdmin(admin.ModelAdmin):
-    list_display = ('bike_id', 'name', 'status_badge', 'remaining_minutes_display', 'is_active')
-    actions = ['unlock_5_mins', 'unlock_30_mins', 'lock_bikes_now', 'beep_find_bike']
+    list_display = ('bike_id', 'name', 'status_badge', 'remaining_minutes_display', 'light_status', 'is_active')
+    actions = [
+        'unlock_5_mins', 'unlock_30_mins', 'lock_bikes_now', 'beep_find_bike',
+        'turn_lights_on', 'turn_lights_off',
+    ]
 
     def status_badge(self, obj):
         if not obj.is_active:
@@ -54,6 +57,12 @@ class BikeAdmin(admin.ModelAdmin):
             return f"Còn {obj.remaining_minutes} phút"
         return "0 phút"
     remaining_minutes_display.short_description = "Thời gian còn lại"
+
+    def light_status(self, obj):
+        label = "Đang bật" if obj.light_enabled else "Đang tắt"
+        color = "green" if obj.light_enabled else "#d9534f"
+        return format_html('<span style="color: {}; font-weight: bold;">{}</span>', color, label)
+    light_status.short_description = "Đèn xe"
 
     # --- CÁC NÚT BẤM ĐÃ BỌC BẮT LỖI AN TOÀN ---
     # Trong file admin.py, sửa lại các action của BikeAdmin như sau:
@@ -79,6 +88,7 @@ class BikeAdmin(admin.ModelAdmin):
         for bike in queryset:
             bike.pending_command = "LOCK"
             bike.pending_duration = 0
+            bike.light_enabled = False
             bike.lock_immediately()
             self.message_user(request, f"Đã phát lệnh KHÓA KHẨN CẤP xe {bike.bike_id}!", messages.WARNING)
 
@@ -88,6 +98,16 @@ class BikeAdmin(admin.ModelAdmin):
             bike.pending_command = "FIND"
             bike.save()
             self.message_user(request, f"Đã phát lệnh còi xe {bike.bike_id}!", messages.INFO)
+
+    @admin.action(description="💡 Bật đèn xe (GPIO5)")
+    def turn_lights_on(self, request, queryset):
+        updated = queryset.update(light_enabled=True, pending_command="LIGHT_ON")
+        self.message_user(request, f"Đã xếp lệnh bật đèn cho {updated} xe.", messages.SUCCESS)
+
+    @admin.action(description="💡 Tắt đèn xe (GPIO5)")
+    def turn_lights_off(self, request, queryset):
+        updated = queryset.update(light_enabled=False, pending_command="LIGHT_OFF")
+        self.message_user(request, f"Đã xếp lệnh tắt đèn cho {updated} xe.", messages.INFO)
 
 
 @admin.register(PaymentLog)

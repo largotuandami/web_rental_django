@@ -12,6 +12,7 @@ class Bike(models.Model):
     # ---> THÊM 2 DÒNG NÀY ĐỂ HÀNG ĐỢI LỆNH CHO ESP32 LẤY VỀ <---
     pending_command = models.CharField("Lệnh chờ", max_length=20, blank=True, default="")
     pending_duration = models.IntegerField("Thời gian chờ (Giây)", default=0)
+    light_enabled = models.BooleanField("Đèn xe đang bật", default=False)
     latitude = models.DecimalField("Vĩ độ GPS", max_digits=9, decimal_places=6, null=True, blank=True)
     longitude = models.DecimalField("Kinh độ GPS", max_digits=9, decimal_places=6, null=True, blank=True)
     geofence_inside = models.BooleanField("Trong vùng địa lý", default=True)
