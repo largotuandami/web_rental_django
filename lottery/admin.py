@@ -87,17 +87,33 @@ class BikeAdmin(admin.ModelAdmin):
     @admin.action(description="🔓 Mở khóa / Cộng thêm 5 Phút (Cứu hộ)")
     def unlock_5_mins(self, request, queryset):
         for bike in queryset:
+            added_seconds = bike.add_rental_time(300)
+            if added_seconds <= 0:
+                self.message_user(
+                    request,
+                    f"Xe {bike.bike_id} đã hết hạn mức PIN hôm nay.",
+                    messages.WARNING,
+                )
+                continue
             bike.pending_command = "UNLOCK"
-            bike.pending_duration += 300  # Cộng dồn nếu đang có lệnh chờ
-            bike.add_rental_time(300)     # Hàm này đã có sẵn lệnh bike.save()
+            bike.pending_duration += added_seconds
+            bike.save(update_fields=("pending_command", "pending_duration"))
             self.message_user(request, f"Đã xếp lệnh mở khóa 5 phút cho xe {bike.bike_id}!", messages.SUCCESS)
 
     @admin.action(description="🔓 Mở khóa / Cộng thêm 30 Phút (Thu tiền mặt)")
     def unlock_30_mins(self, request, queryset):
         for bike in queryset:
+            added_seconds = bike.add_rental_time(1800)
+            if added_seconds <= 0:
+                self.message_user(
+                    request,
+                    f"Xe {bike.bike_id} đã hết hạn mức PIN hôm nay.",
+                    messages.WARNING,
+                )
+                continue
             bike.pending_command = "UNLOCK"
-            bike.pending_duration += 1800
-            bike.add_rental_time(1800)
+            bike.pending_duration += added_seconds
+            bike.save(update_fields=("pending_command", "pending_duration"))
             self.message_user(request, f"Đã xếp lệnh mở khóa 30 phút cho xe {bike.bike_id}!", messages.SUCCESS)
 
     @admin.action(description="🔒 KHÓA XE KHẨN CẤP NGAY LẬP TỨC")

@@ -2,6 +2,9 @@ from django.db import models
 from django.utils import timezone
 from datetime import timedelta
 
+DAILY_RENTAL_LIMIT_SECONDS = 90 * 60
+
+
 class Bike(models.Model):
     bike_id = models.CharField("Mã xe (VD: BIKE_01)", max_length=20, unique=True)
     name = models.CharField("Tên hiển thị", max_length=50, default="Xe điện ven hồ 01")
@@ -12,6 +15,8 @@ class Bike(models.Model):
     # ---> THÊM 2 DÒNG NÀY ĐỂ HÀNG ĐỢI LỆNH CHO ESP32 LẤY VỀ <---
     pending_command = models.CharField("Lệnh chờ", max_length=20, blank=True, default="")
     pending_duration = models.IntegerField("Thời gian chờ (Giây)", default=0)
+    daily_rental_date = models.DateField("Ngày cấp thời gian gần nhất", null=True, blank=True)
+    daily_rental_seconds = models.PositiveIntegerField("Thời gian đã cấp trong ngày (Giây)", default=0)
     light_enabled = models.BooleanField("Đèn xe đang bật", default=False)
     latitude = models.DecimalField("Vĩ độ GPS", max_digits=9, decimal_places=6, null=True, blank=True)
     longitude = models.DecimalField("Kinh độ GPS", max_digits=9, decimal_places=6, null=True, blank=True)
@@ -34,13 +39,34 @@ class Bike(models.Model):
         return 0
 
     def add_rental_time(self, seconds):
-        """Cộng dồn thời gian thuê mới vào Database"""
+        """Cộng thời gian thuê nhưng không vượt quá 90 phút mỗi ngày."""
         now = timezone.now()
+        today = timezone.localdate()
+        if self.daily_rental_date != today:
+            self.daily_rental_date = today
+            self.daily_rental_seconds = 0
+
+        available_seconds = self.remaining_daily_seconds()
+        added_seconds = min(max(0, int(seconds)), available_seconds)
+        if added_seconds <= 0:
+            return 0
+
         if self.rental_end_time and self.rental_end_time > now:
-            self.rental_end_time += timedelta(seconds=seconds)
+            self.rental_end_time += timedelta(seconds=added_seconds)
         else:
-            self.rental_end_time = now + timedelta(seconds=seconds)
+            self.rental_end_time = now + timedelta(seconds=added_seconds)
+        self.daily_rental_seconds += added_seconds
         self.save()
+        return added_seconds
+
+    def remaining_daily_seconds(self):
+        """Số giây còn có thể cấp trong ngày hiện tại."""
+        if self.daily_rental_date != timezone.localdate():
+            return DAILY_RENTAL_LIMIT_SECONDS
+        return max(0, DAILY_RENTAL_LIMIT_SECONDS - self.daily_rental_seconds)
+
+    def remaining_daily_minutes(self):
+        return self.remaining_daily_seconds() // 60
 
     def lock_immediately(self):
         """Khóa xe ngay lập tức"""

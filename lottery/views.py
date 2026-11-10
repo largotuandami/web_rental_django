@@ -13,9 +13,9 @@ ACCOUNT_NAME = "DO NGOC TUAN"   # Tên chủ tài khoản
 SEPAY_API_KEY = "Tuan.m12345*"
 
 PRICING = {
-    2000: 60,      # Test: 2.000đ -> 1 phút
+    1000: 60,      # 1.000đ -> 1 phút
     30000: 1800,   # 30.000đ -> 30 phút
-    50000: 3600,   # 50.000đ -> 60 phút
+    60000: 3600,   # 60.000đ -> 60 phút
 }
 
 
@@ -89,7 +89,16 @@ def rent_bike_view(request, bike_id):
         return HttpResponse("<h2 style='text-align:center;margin-top:50px;'>Xe đang tạm ngưng bảo trì. Vui lòng chọn xe bên cạnh!</h2>")
 
     clean_bike_id = bike.bike_id.replace("_", "")
-    amount = int(request.GET.get("amount", 30000))
+    try:
+        requested_amount = max(0, int(request.GET.get("amount", 30000)))
+    except (TypeError, ValueError):
+        requested_amount = 30000
+    available_minutes = bike.remaining_daily_minutes()
+    requested_minutes = requested_amount // 1000
+    if requested_minutes <= 0:
+        requested_minutes = 30
+    selected_minutes = min(requested_minutes, available_minutes)
+    amount = selected_minutes * 1000
     transfer_content = f"THUEXE {clean_bike_id}"
 
     encoded_content = urllib.parse.quote(transfer_content)
@@ -247,15 +256,24 @@ def rent_bike_view(request, bike_id):
             <div id="qr-section">
                 <p class="package-label">Bấm chọn gói thời gian:</p>
                 <div class="package-options">
-                    <a class="btn" href="?amount=2000">Test 1P (2k)</a>
-                    <a class="btn" href="?amount=30000">30 Phút (30k)</a>
-                    <a class="btn" href="?amount=50000">60 Phút (50k)</a>
+                    {"".join(
+                        f'<a class="btn" href="?amount={minutes * 1000}">{minutes} Phút ({minutes * 1000:,}đ)</a>'
+                        for minutes in (1, 30, 60)
+                        if minutes <= available_minutes
+                    )}
+                    {(
+                        f'<a class="btn" href="?amount={available_minutes * 1000}">Tối đa {available_minutes} Phút ({available_minutes * 1000:,}đ)</a>'
+                        if available_minutes > 0 and available_minutes not in (1, 30, 60)
+                        else ""
+                    )}
                 </div>
-                <img class="qr-image" src="{qr_url}" alt="Mã VietQR" />
-                <p class="waiting-message">
-                    ⏳ Đang chờ thanh toán...
-                    <small>(Màn hình này sẽ tự động báo thành công ngay sau khi bạn chuyển khoản!)</small>
-                </p>
+                {(
+                    f'<img class="qr-image" src="{qr_url}" alt="Mã VietQR" />'
+                    f'<p class="waiting-message">⏳ Đang chờ thanh toán...'
+                    f'<small>QR này có giá {amount:,}đ, tương ứng {selected_minutes} phút còn khả dụng hôm nay.</small></p>'
+                    if selected_minutes > 0
+                    else '<p class="waiting-message">⚠️ Xe đã hết hạn mức PIN 90 phút hôm nay.<small>Vui lòng quay lại vào ngày mai.</small></p>'
+                )}
             </div>
         </div>
 
@@ -424,19 +442,26 @@ def payment_webhook(request):
                     {"success": True, "message": "Ignored: bike not found"}
                 )
 
-            duration_sec = PRICING.get(amount)
-            if not duration_sec:
-                duration_sec = int((amount / 1000) * 60)
+            duration_sec = PRICING.get(amount, (amount // 1000) * 60)
 
             if duration_sec > 0:
-                bike.pending_command = "UNLOCK"
-                bike.pending_duration += duration_sec
-                bike.light_enabled = True
-                bike.add_rental_time(duration_sec)
-                PaymentLog.objects.create(
-                    bike=bike, amount=amount, duration_sec=duration_sec, content=content
-                )
-                return JsonResponse({"success": True, "bike": bike.bike_id, "added_sec": duration_sec})
+                from django.db import transaction
+                with transaction.atomic():
+                    bike = Bike.objects.select_for_update().get(pk=bike.pk)
+                    added_sec = bike.add_rental_time(duration_sec)
+                    if added_sec <= 0:
+                        return JsonResponse({
+                            "success": False,
+                            "message": "Xe đã hết hạn mức PIN 90 phút hôm nay",
+                        }, status=409)
+                    bike.pending_command = "UNLOCK"
+                    bike.pending_duration += added_sec
+                    bike.light_enabled = True
+                    bike.save(update_fields=("pending_command", "pending_duration", "light_enabled"))
+                    PaymentLog.objects.create(
+                        bike=bike, amount=amount, duration_sec=added_sec, content=content
+                    )
+                return JsonResponse({"success": True, "bike": bike.bike_id, "added_sec": added_sec})
 
         return JsonResponse({"success": True, "message": "Ignored"})
     except Exception as e:
