@@ -82,7 +82,7 @@ class GeofenceEvent(models.Model):
     latitude = models.DecimalField("Vĩ độ", max_digits=9, decimal_places=6)
     longitude = models.DecimalField("Kinh độ", max_digits=9, decimal_places=6)
     is_inside = models.BooleanField("Trong vùng")
-    created_at = models.DateTimeField("Thời gian", auto_now_add=True)
+    created_at = models.DateTimeField("Thời gian", auto_now_add=True, db_index=True)
 
     class Meta:
         ordering = ("-created_at",)

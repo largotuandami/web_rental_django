@@ -1,6 +1,7 @@
 import json
 import re
 import urllib.parse
+from datetime import timedelta
 from django.http import JsonResponse, HttpResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -379,6 +380,7 @@ def gps_update_api(request, bike_id):
     is_inside = _point_in_polygon(latitude, longitude, geofence.polygon)
     previous_state = bike.geofence_inside
     now = timezone.now()
+    GeofenceEvent.objects.filter(created_at__lt=now - timedelta(days=1)).delete()
     bike.latitude = latitude
     bike.longitude = longitude
     bike.geofence_inside = is_inside
