@@ -31,7 +31,8 @@ def send_mqtt_command(bike_id, command, duration=0):
 class BikeAdmin(admin.ModelAdmin):
     list_display = ('bike_id', 'name', 'status_badge', 'remaining_minutes_display', 'light_status', 'is_active')
     actions = [
-        'unlock_5_mins', 'unlock_30_mins', 'lock_bikes_now', 'beep_find_bike',
+        'unlock_5_mins', 'unlock_30_mins', 'lock_bikes_now',
+        'beep_find_bike', 'silence_find_bike',
         'turn_lights_on', 'turn_lights_off',
     ]
 
@@ -96,8 +97,14 @@ class BikeAdmin(admin.ModelAdmin):
     def beep_find_bike(self, request, queryset):
         for bike in queryset:
             bike.pending_command = "FIND"
+            bike.pending_duration = 0
             bike.save()
             self.message_user(request, f"Đã phát lệnh còi xe {bike.bike_id}!", messages.INFO)
+
+    @admin.action(description="🔇 Tắt còi tìm xe trong bãi")
+    def silence_find_bike(self, request, queryset):
+        updated = queryset.update(pending_command="SILENCE", pending_duration=0)
+        self.message_user(request, f"Đã xếp lệnh tắt còi cho {updated} xe.", messages.INFO)
 
     @admin.action(description="💡 Bật đèn xe (GPIO5)")
     def turn_lights_on(self, request, queryset):
