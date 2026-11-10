@@ -29,7 +29,10 @@ def send_mqtt_command(bike_id, command, duration=0):
 
 @admin.register(Bike)
 class BikeAdmin(admin.ModelAdmin):
-    list_display = ('bike_id', 'name', 'status_badge', 'remaining_minutes_display', 'light_status', 'is_active')
+    list_display = (
+        'bike_id', 'name', 'status_badge', 'remaining_minutes_display',
+        'light_status', 'gps_location', 'is_active',
+    )
     actions = [
         'unlock_5_mins', 'unlock_30_mins', 'lock_bikes_now',
         'beep_find_bike', 'silence_find_bike',
@@ -64,6 +67,19 @@ class BikeAdmin(admin.ModelAdmin):
         color = "green" if obj.light_enabled else "#d9534f"
         return format_html('<span style="color: {}; font-weight: bold;">{}</span>', color, label)
     light_status.short_description = "Đèn xe"
+
+    def gps_location(self, obj):
+        if obj.latitude is None or obj.longitude is None:
+            return "Chưa có GPS"
+        latitude = f"{obj.latitude:.6f}"
+        longitude = f"{obj.longitude:.6f}"
+        maps_url = f"https://www.google.com/maps?q={latitude},{longitude}"
+        if obj.last_gps_at:
+            label = f"{latitude}, {longitude} ({obj.last_gps_at:%d/%m %H:%M})"
+        else:
+            label = f"{latitude}, {longitude}"
+        return format_html('<a href="{}" target="_blank" rel="noopener">{}</a>', maps_url, label)
+    gps_location.short_description = "Vị trí GPS"
 
     # --- CÁC NÚT BẤM ĐÃ BỌC BẮT LỖI AN TOÀN ---
     # Trong file admin.py, sửa lại các action của BikeAdmin như sau:
