@@ -31,6 +31,7 @@ def send_mqtt_command(bike_id, command, duration=0):
 class BikeAdmin(admin.ModelAdmin):
     list_display = (
         'bike_id', 'name', 'status_badge', 'remaining_minutes_display',
+        'daily_pin_remaining_display',
         'light_status', 'gps_location', 'is_active',
     )
     actions = [
@@ -62,6 +63,10 @@ class BikeAdmin(admin.ModelAdmin):
             return f"Còn {obj.remaining_minutes} phút"
         return "0 phút"
     remaining_minutes_display.short_description = "Thời gian còn lại"
+
+    def daily_pin_remaining_display(self, obj):
+        return f"Còn {obj.remaining_daily_minutes()} phút"
+    daily_pin_remaining_display.short_description = "PIN còn lại hôm nay"
 
     def light_status(self, obj):
         label = "Đang bật" if obj.light_enabled else "Đang tắt"
