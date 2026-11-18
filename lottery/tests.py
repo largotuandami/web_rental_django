@@ -4,7 +4,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from .models import DAILY_RENTAL_LIMIT_SECONDS, Bike
-from .views import _available_qr_packages
+from .views import _available_qr_packages, rental_duration_for_amount
 
 
 class DailyRentalLimitTests(TestCase):
@@ -26,7 +26,13 @@ class DailyRentalLimitTests(TestCase):
         self.assertEqual(self.bike.remaining_daily_minutes(), 90)
 
     def test_qr_packages_follow_remaining_daily_minutes(self):
-        self.assertEqual(_available_qr_packages(90), ((5, 10000), (20, 40000), (30, 50000)))
+        self.assertEqual(_available_qr_packages(90), ((10, 20000), (20, 40000), (30, 60000)))
         self.assertEqual(_available_qr_packages(25), ((10, 20000), (20, 40000)))
         self.assertEqual(_available_qr_packages(15), ((10, 20000),))
         self.assertEqual(_available_qr_packages(9), ())
+
+    def test_rental_duration_uses_two_thousand_dong_per_minute(self):
+        self.assertEqual(rental_duration_for_amount(6000), 3 * 60)
+        self.assertEqual(rental_duration_for_amount(12000), 6 * 60)
+        self.assertEqual(rental_duration_for_amount(20000), 10 * 60)
+        self.assertEqual(rental_duration_for_amount(6500), 0)

@@ -12,14 +12,15 @@ ACCOUNT_NO = "37312101986"       # Số tài khoản của bạn
 ACCOUNT_NAME = "DO NGOC TUAN"   # Tên chủ tài khoản
 SEPAY_API_KEY = "Tuan.m12345*"
 
-PRICING = {
-    10000: 300,    # 10.000đ -> 5 phút
-    20000: 600,    # 20.000đ -> 10 phút
-    40000: 1200,   # 40.000đ -> 20 phút
-    50000: 1800,   # 50.000đ -> 30 phút
-}
+MINUTE_PRICE = 2000
 
-QR_PACKAGES = ((5, 10000), (20, 40000), (30, 50000))
+QR_PACKAGES = ((10, 20000), (20, 40000), (30, 60000))
+
+
+def rental_duration_for_amount(amount):
+    if amount <= 0 or amount % MINUTE_PRICE != 0:
+        return 0
+    return amount // MINUTE_PRICE * 60
 
 
 def _available_qr_packages(available_minutes):
@@ -103,9 +104,9 @@ def rent_bike_view(request, bike_id):
 
     clean_bike_id = bike.bike_id.replace("_", "")
     try:
-        requested_amount = max(0, int(request.GET.get("amount", 10000)))
+        requested_amount = max(0, int(request.GET.get("amount", 20000)))
     except (TypeError, ValueError):
-        requested_amount = 10000
+        requested_amount = 20000
     available_minutes = bike.remaining_daily_minutes()
     qr_packages = _available_qr_packages(available_minutes)
     package_amounts = {package_amount for _, package_amount in qr_packages}
@@ -453,7 +454,7 @@ def payment_webhook(request):
                     {"success": True, "message": "Ignored: bike not found"}
                 )
 
-            duration_sec = PRICING.get(amount, 0)
+            duration_sec = rental_duration_for_amount(amount)
 
             if duration_sec > 0:
                 from django.db import transaction
