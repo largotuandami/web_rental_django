@@ -2,8 +2,10 @@ from datetime import timedelta
 
 from django.test import TestCase
 from django.utils import timezone
+from django.urls import reverse
+import json
 
-from .models import DAILY_RENTAL_LIMIT_SECONDS, Bike
+from .models import DAILY_RENTAL_LIMIT_SECONDS, Bike, PaymentLog
 from .views import _available_qr_packages, rental_duration_for_amount
 
 
@@ -36,3 +38,51 @@ class DailyRentalLimitTests(TestCase):
         self.assertEqual(rental_duration_for_amount(12000), 6 * 60)
         self.assertEqual(rental_duration_for_amount(20000), 10 * 60)
         self.assertEqual(rental_duration_for_amount(6500), 0)
+
+
+class PaymentOutboxTests(TestCase):
+    def setUp(self):
+        self.bike = Bike.objects.create(bike_id="BIKE_01")
+
+    def post_payment(self, external_id="bank-transfer-123"):
+        return self.client.post(
+            reverse("payment_webhook"),
+            data=json.dumps({
+                "id": external_id,
+                "transferAmount": 20000,
+                "content": "THUEXE BIKE01",
+            }),
+            content_type="application/json",
+        )
+
+    def test_duplicate_webhook_does_not_add_time_twice(self):
+        first = self.post_payment()
+        second = self.post_payment()
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.json()["duplicate"], True)
+        self.assertEqual(PaymentLog.objects.count(), 1)
+        self.bike.refresh_from_db()
+        self.assertEqual(self.bike.pending_command, "UNLOCK")
+        self.assertEqual(PaymentLog.objects.get().duration_sec, 600)
+
+    def test_sync_keeps_command_until_ack_and_ack_clears_exact_command(self):
+        self.post_payment()
+        self.bike.refresh_from_db()
+        command_id = self.bike.pending_command_id
+
+        first_sync = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id])
+        )
+        self.bike.refresh_from_db()
+        self.assertEqual(first_sync.json()["command"], "UNLOCK")
+        self.assertEqual(self.bike.pending_command, "UNLOCK")
+
+        ack = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id]),
+            {"ack": command_id},
+        )
+        self.bike.refresh_from_db()
+        self.assertEqual(ack.status_code, 200)
+        self.assertEqual(self.bike.pending_command, "")
+        self.assertEqual(self.bike.pending_command_id, "")

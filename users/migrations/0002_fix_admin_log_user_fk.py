@@ -39,6 +39,16 @@ FOREIGN KEY (user_id) REFERENCES auth_user (id);
 """
 
 
+def forward(apps, schema_editor):
+    if schema_editor.connection.vendor == "postgresql":
+        schema_editor.execute(FORWARD_SQL)
+
+
+def reverse(apps, schema_editor):
+    if schema_editor.connection.vendor == "postgresql":
+        schema_editor.execute(REVERSE_SQL)
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -47,5 +57,5 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        migrations.RunSQL(FORWARD_SQL, REVERSE_SQL),
+        migrations.RunPython(forward, reverse),
     ]

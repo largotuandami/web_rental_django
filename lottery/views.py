@@ -1,10 +1,13 @@
 import json
 import re
 import urllib.parse
+import uuid
+import hashlib
 from datetime import timedelta
 from django.http import JsonResponse, HttpResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
+from django.db import transaction
 from .models import Bike, Geofence, GeofenceEvent, PaymentLog
 
 BANK_ID = "TPB"                  # Mã ngân hàng của bạn
@@ -442,6 +445,31 @@ def payment_webhook(request):
         data = json.loads(request.body.decode("utf-8"))
         content = str(data.get("content") or data.get("description") or "").upper()
         amount = int(data.get("transferAmount") or data.get("amount") or 0)
+        external_id = next(
+            (
+                str(data[key]).strip()
+                for key in (
+                    "id", "transferId", "transactionId", "transaction_id",
+                    "referenceCode", "reference_code",
+                )
+                if data.get(key) is not None and str(data[key]).strip()
+            ),
+            None,
+        )
+        if external_id is None:
+            fallback = json.dumps(
+                {
+                    "content": content,
+                    "amount": amount,
+                    "date": data.get("transactionDate")
+                    or data.get("transferDate")
+                    or data.get("date"),
+                    "account": data.get("accountNumber") or data.get("account"),
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            external_id = "fallback-" + hashlib.sha256(fallback.encode("utf-8")).hexdigest()
 
         match = re.search(
             r"THUEXE\s*((?:BIKE|XE)[\s_-]*\d+)",
@@ -457,27 +485,72 @@ def payment_webhook(request):
             duration_sec = rental_duration_for_amount(amount)
 
             if duration_sec > 0:
-                from django.db import transaction
                 with transaction.atomic():
+                    existing = PaymentLog.objects.select_for_update().filter(
+                        external_id=external_id
+                    ).first()
+                    if existing:
+                        remaining = 0
+                        if (
+                            existing.bike.rental_end_time
+                            and existing.bike.rental_end_time > timezone.now()
+                        ):
+                            remaining = int(
+                                (existing.bike.rental_end_time - timezone.now()).total_seconds()
+                            )
+                        return JsonResponse({
+                            "success": True,
+                            "bike": existing.bike.bike_id,
+                            "added_sec": 0,
+                            "duplicate": True,
+                            "remaining_seconds": max(0, remaining),
+                        })
                     bike = Bike.objects.select_for_update().get(pk=bike.pk)
                     added_sec = bike.add_rental_time(duration_sec)
                     if added_sec <= 0:
+                        PaymentLog.objects.create(
+                            bike=bike,
+                            amount=amount,
+                            duration_sec=0,
+                            content=content,
+                            external_id=external_id,
+                        )
                         return JsonResponse({
                             "success": False,
                             "message": "Xe đã hết hạn mức PIN 90 phút hôm nay",
                         }, status=409)
+                    command_id = uuid.uuid4().hex
                     bike.pending_command = "UNLOCK"
                     bike.pending_duration += added_sec
                     bike.light_enabled = True
-                    bike.save(update_fields=("pending_command", "pending_duration", "light_enabled"))
+                    bike.pending_command_id = command_id
+                    bike.save(update_fields=(
+                        "pending_command",
+                        "pending_duration",
+                        "pending_command_id",
+                        "light_enabled",
+                    ))
                     PaymentLog.objects.create(
-                        bike=bike, amount=amount, duration_sec=added_sec, content=content
+                        bike=bike,
+                        amount=amount,
+                        duration_sec=added_sec,
+                        content=content,
+                        external_id=external_id,
                     )
-                return JsonResponse({"success": True, "bike": bike.bike_id, "added_sec": added_sec})
+                return JsonResponse({
+                    "success": True,
+                    "bike": bike.bike_id,
+                    "added_sec": added_sec,
+                    "command_id": command_id,
+                })
 
         return JsonResponse({"success": True, "message": "Ignored"})
-    except Exception as e:
-        return JsonResponse({"success": False, "error": str(e)}, status=500)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        return JsonResponse({"success": False, "error": str(exc)}, status=400)
+    except Exception:
+        return JsonResponse({"success": False, "error": "Webhook processing failed"}, status=500)
+
+
 @csrf_exempt
 def esp32_sync_api(request, bike_id):
     bike = _get_bike(bike_id)
@@ -486,25 +559,45 @@ def esp32_sync_api(request, bike_id):
 
     # Cập nhật điện áp ắc quy từ ESP32 gửi lên (nếu có)
     batt = request.GET.get("batt")
+    batt_value = None
     if batt:
         try:
-            bike.battery_volts = float(batt)
+            batt_value = float(batt)
         except ValueError:
             pass
 
-    # Lấy lệnh đang chờ gửi xuống cho ESP32
-    cmd = bike.pending_command
-    dur = bike.pending_duration
+    ack_id = request.GET.get("ack", "").strip()
+    with transaction.atomic():
+        bike = Bike.objects.select_for_update().get(pk=bike.pk)
+        if ack_id and bike.pending_command_id == ack_id:
+            bike.pending_command = ""
+            bike.pending_duration = 0
+            bike.pending_command_id = ""
+            bike.save(update_fields=(
+                "pending_command",
+                "pending_duration",
+                "pending_command_id",
+            ))
 
-    # Sau khi giao lệnh cho ESP32 xong thì xóa lệnh chờ đi để không bị lặp lại
-    if cmd:
-        bike.pending_command = ""
-        bike.pending_duration = 0
-    bike.save()
+        cmd = bike.pending_command
+        dur = bike.pending_duration
+        command_id = bike.pending_command_id
+        remaining_seconds = 0
+        if bike.is_rented:
+            remaining_seconds = max(
+                0,
+                int((bike.rental_end_time - timezone.now()).total_seconds()),
+            )
+        if batt_value is not None:
+            bike.battery_volts = batt_value
+            bike.save(update_fields=("battery_volts",))
 
     return JsonResponse({
         "command": cmd if cmd else "NONE",
-        "duration": dur
+        "duration": dur,
+        "command_id": command_id,
+        "remaining_seconds": remaining_seconds,
+        "is_rented": bike.is_rented,
     })
 
 def bike_status_api(request, bike_id):
@@ -523,6 +616,5 @@ def bike_status_api(request, bike_id):
         "is_rented": bike.is_rented,
         "remaining_minutes": bike.remaining_minutes,
         "remaining_seconds": remaining_seconds,
-        # Cờ báo hiệu mạch ESP32 đã lấy lệnh về chưa (pending_command == "" nghĩa là ESP32 đã nhận lệnh)
-        "esp32_confirmed": (bike.pending_command == "")
+        "esp32_confirmed": not bool(bike.pending_command_id)
     })

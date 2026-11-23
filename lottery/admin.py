@@ -171,7 +171,7 @@ class BikeAdmin(admin.ModelAdmin):
 
 @admin.register(PaymentLog)
 class PaymentLogAdmin(admin.ModelAdmin):
-    list_display = ('bike', 'amount', 'duration_sec', 'content', 'created_at')
+    list_display = ('bike', 'amount', 'duration_sec', 'external_id', 'content', 'created_at')
     list_filter = ('bike', 'created_at')
 
 

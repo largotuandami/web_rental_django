@@ -15,6 +15,7 @@ class Bike(models.Model):
     # ---> THÊM 2 DÒNG NÀY ĐỂ HÀNG ĐỢI LỆNH CHO ESP32 LẤY VỀ <---
     pending_command = models.CharField("Lệnh chờ", max_length=20, blank=True, default="")
     pending_duration = models.IntegerField("Thời gian chờ (Giây)", default=0)
+    pending_command_id = models.CharField("ID lệnh chờ", max_length=64, blank=True, default="")
     daily_rental_date = models.DateField("Ngày cấp thời gian gần nhất", null=True, blank=True)
     daily_rental_seconds = models.PositiveIntegerField("Thời gian đã cấp trong ngày (Giây)", default=0)
     light_enabled = models.BooleanField("Đèn xe đang bật", default=False)
@@ -83,6 +84,14 @@ class PaymentLog(models.Model):
     amount = models.IntegerField("Số tiền (VNĐ)")
     duration_sec = models.IntegerField("Thời gian cấp (Giây)")
     content = models.CharField("Nội dung CK", max_length=255)
+    external_id = models.CharField(
+        "Mã giao dịch ngân hàng",
+        max_length=191,
+        null=True,
+        blank=True,
+        unique=True,
+        db_index=True,
+    )
     created_at = models.DateTimeField("Thời gian", auto_now_add=True)
 
     def __str__(self):
