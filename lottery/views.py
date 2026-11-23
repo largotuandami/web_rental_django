@@ -7,7 +7,7 @@ from datetime import timedelta
 from django.http import JsonResponse, HttpResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from .models import Bike, Geofence, GeofenceEvent, PaymentLog
 
 BANK_ID = "TPB"                  # Mã ngân hàng của bạn
@@ -485,58 +485,87 @@ def payment_webhook(request):
             duration_sec = rental_duration_for_amount(amount)
 
             if duration_sec > 0:
-                with transaction.atomic():
-                    existing = PaymentLog.objects.select_for_update().filter(
+                try:
+                    with transaction.atomic():
+                        bike = Bike.objects.select_for_update().get(pk=bike.pk)
+                        existing = PaymentLog.objects.filter(
+                            external_id=external_id
+                        ).select_related("bike").first()
+                        if existing:
+                            now = timezone.now()
+                            remaining = 0
+                            if (
+                                existing.bike.rental_end_time
+                                and existing.bike.rental_end_time > now
+                            ):
+                                remaining = max(
+                                    1,
+                                    int((existing.bike.rental_end_time - now).total_seconds()),
+                                )
+                            return JsonResponse({
+                                "success": True,
+                                "bike": existing.bike.bike_id,
+                                "added_sec": 0,
+                                "duplicate": True,
+                                "remaining_seconds": remaining,
+                            })
+                        added_sec = bike.add_rental_time(duration_sec)
+                        if added_sec <= 0:
+                            PaymentLog.objects.create(
+                                bike=bike,
+                                amount=amount,
+                                duration_sec=0,
+                                content=content,
+                                external_id=external_id,
+                            )
+                            return JsonResponse({
+                                "success": False,
+                                "message": "Xe đã hết hạn mức PIN 90 phút hôm nay",
+                            }, status=409)
+                        command_id = uuid.uuid4().hex
+                        if bike.pending_command == "UNLOCK":
+                            bike.pending_duration += added_sec
+                        else:
+                            bike.pending_duration = added_sec
+                        bike.pending_command = "UNLOCK"
+                        bike.light_enabled = True
+                        bike.pending_command_id = command_id
+                        bike.save(update_fields=(
+                            "pending_command",
+                            "pending_duration",
+                            "pending_command_id",
+                            "light_enabled",
+                        ))
+                        PaymentLog.objects.create(
+                            bike=bike,
+                            amount=amount,
+                            duration_sec=added_sec,
+                            content=content,
+                            external_id=external_id,
+                        )
+                except IntegrityError:
+                    existing = PaymentLog.objects.filter(
                         external_id=external_id
-                    ).first()
+                    ).select_related("bike").first()
                     if existing:
+                        now = timezone.now()
                         remaining = 0
                         if (
                             existing.bike.rental_end_time
-                            and existing.bike.rental_end_time > timezone.now()
+                            and existing.bike.rental_end_time > now
                         ):
-                            remaining = int(
-                                (existing.bike.rental_end_time - timezone.now()).total_seconds()
+                            remaining = max(
+                                1,
+                                int((existing.bike.rental_end_time - now).total_seconds()),
                             )
                         return JsonResponse({
                             "success": True,
                             "bike": existing.bike.bike_id,
                             "added_sec": 0,
                             "duplicate": True,
-                            "remaining_seconds": max(0, remaining),
+                            "remaining_seconds": remaining,
                         })
-                    bike = Bike.objects.select_for_update().get(pk=bike.pk)
-                    added_sec = bike.add_rental_time(duration_sec)
-                    if added_sec <= 0:
-                        PaymentLog.objects.create(
-                            bike=bike,
-                            amount=amount,
-                            duration_sec=0,
-                            content=content,
-                            external_id=external_id,
-                        )
-                        return JsonResponse({
-                            "success": False,
-                            "message": "Xe đã hết hạn mức PIN 90 phút hôm nay",
-                        }, status=409)
-                    command_id = uuid.uuid4().hex
-                    bike.pending_command = "UNLOCK"
-                    bike.pending_duration += added_sec
-                    bike.light_enabled = True
-                    bike.pending_command_id = command_id
-                    bike.save(update_fields=(
-                        "pending_command",
-                        "pending_duration",
-                        "pending_command_id",
-                        "light_enabled",
-                    ))
-                    PaymentLog.objects.create(
-                        bike=bike,
-                        amount=amount,
-                        duration_sec=added_sec,
-                        content=content,
-                        external_id=external_id,
-                    )
+                    raise
                 return JsonResponse({
                     "success": True,
                     "bike": bike.bike_id,
@@ -569,35 +598,53 @@ def esp32_sync_api(request, bike_id):
     ack_id = request.GET.get("ack", "").strip()
     with transaction.atomic():
         bike = Bike.objects.select_for_update().get(pk=bike.pk)
+        update_fields = []
         if ack_id and bike.pending_command_id == ack_id:
             bike.pending_command = ""
             bike.pending_duration = 0
             bike.pending_command_id = ""
-            bike.save(update_fields=(
+            update_fields.extend((
                 "pending_command",
                 "pending_duration",
                 "pending_command_id",
             ))
 
+        # Tự chữa lành nếu có pending_command nhưng thiếu command_id (tránh kẹt lệnh vĩnh viễn)
+        if bike.pending_command and not bike.pending_command_id:
+            bike.pending_command_id = uuid.uuid4().hex
+            if "pending_command_id" not in update_fields:
+                update_fields.append("pending_command_id")
+
+        if batt_value is not None:
+            bike.battery_volts = batt_value
+            update_fields.append("battery_volts")
+
+        if update_fields:
+            bike.save(update_fields=tuple(update_fields))
+
+        now = timezone.now()
         cmd = bike.pending_command
         dur = bike.pending_duration
         command_id = bike.pending_command_id
         remaining_seconds = 0
-        if bike.is_rented:
+        if bike.rental_end_time and bike.rental_end_time > now:
             remaining_seconds = max(
-                0,
-                int((bike.rental_end_time - timezone.now()).total_seconds()),
+                1,
+                int((bike.rental_end_time - now).total_seconds()),
             )
-        if batt_value is not None:
-            bike.battery_volts = batt_value
-            bike.save(update_fields=("battery_volts",))
+        is_rented = remaining_seconds > 0
+        light_enabled = bike.light_enabled
+        geofence_inside = bike.geofence_inside
 
     return JsonResponse({
         "command": cmd if cmd else "NONE",
         "duration": dur,
         "command_id": command_id,
         "remaining_seconds": remaining_seconds,
-        "is_rented": bike.is_rented,
+        "is_rented": is_rented,
+        "light_enabled": light_enabled,
+        "geofence_inside": geofence_inside,
+        "server_epoch": int(now.timestamp()),
     })
 
 def bike_status_api(request, bike_id):
@@ -605,16 +652,15 @@ def bike_status_api(request, bike_id):
     if bike is None:
         return JsonResponse({"error": "Bike not found"}, status=404)
 
-    # Tính chính xác tổng số giây còn lại
+    now = timezone.now()
     remaining_seconds = 0
-    if bike.is_rented:
-        from django.utils import timezone
-        diff = bike.rental_end_time - timezone.now()
-        remaining_seconds = max(0, int(diff.total_seconds()))
+    if bike.rental_end_time and bike.rental_end_time > now:
+        remaining_seconds = max(1, int((bike.rental_end_time - now).total_seconds()))
+    is_rented = remaining_seconds > 0
 
     return JsonResponse({
-        "is_rented": bike.is_rented,
-        "remaining_minutes": bike.remaining_minutes,
+        "is_rented": is_rented,
+        "remaining_minutes": max(1, remaining_seconds // 60) if is_rented else 0,
         "remaining_seconds": remaining_seconds,
-        "esp32_confirmed": not bool(bike.pending_command_id)
+        "esp32_confirmed": not bool(bike.pending_command) and not bool(bike.pending_command_id),
     })

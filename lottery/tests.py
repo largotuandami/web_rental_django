@@ -1,10 +1,13 @@
 from datetime import timedelta
 
-from django.test import TestCase
+from django.contrib.admin.sites import AdminSite
+from django.contrib.messages.storage.fallback import FallbackStorage
+from django.test import RequestFactory, TestCase
 from django.utils import timezone
 from django.urls import reverse
 import json
 
+from .admin import BikeAdmin
 from .models import DAILY_RENTAL_LIMIT_SECONDS, Bike, PaymentLog
 from .views import _available_qr_packages, rental_duration_for_amount
 
@@ -86,3 +89,111 @@ class PaymentOutboxTests(TestCase):
         self.assertEqual(ack.status_code, 200)
         self.assertEqual(self.bike.pending_command, "")
         self.assertEqual(self.bike.pending_command_id, "")
+        ack_payload = ack.json()
+        self.assertTrue(ack_payload["is_rented"])
+        self.assertGreater(ack_payload["remaining_seconds"], 0)
+        self.assertTrue(ack_payload["light_enabled"])
+        self.assertTrue(ack_payload["geofence_inside"])
+        self.assertGreater(ack_payload["server_epoch"], 1700000000)
+
+    def test_stale_ack_does_not_clear_newer_payment_command(self):
+        self.post_payment("bank-transfer-1")
+        self.bike.refresh_from_db()
+        first_cmd_id = self.bike.pending_command_id
+
+        self.post_payment("bank-transfer-2")
+        self.bike.refresh_from_db()
+        second_cmd_id = self.bike.pending_command_id
+        self.assertNotEqual(first_cmd_id, second_cmd_id)
+
+        stale_ack = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id]),
+            {"ack": first_cmd_id},
+        )
+        self.bike.refresh_from_db()
+        self.assertEqual(stale_ack.json()["command"], "UNLOCK")
+        self.assertEqual(stale_ack.json()["command_id"], second_cmd_id)
+        self.assertEqual(self.bike.pending_command, "UNLOCK")
+        self.assertEqual(self.bike.pending_command_id, second_cmd_id)
+
+    def test_sync_auto_heals_missing_command_id(self):
+        self.bike.pending_command = "LOCK"
+        self.bike.pending_command_id = ""
+        self.bike.save()
+
+        resp = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id]))
+        payload = resp.json()
+        self.assertEqual(payload["command"], "LOCK")
+        self.assertTrue(payload["command_id"])
+
+        ack = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id]),
+            {"ack": payload["command_id"]},
+        )
+        self.bike.refresh_from_db()
+        self.assertEqual(ack.json()["command"], "NONE")
+        self.assertEqual(self.bike.pending_command, "")
+        self.assertEqual(self.bike.pending_command_id, "")
+
+
+class AdminCommandAckTests(TestCase):
+    def setUp(self):
+        self.bike = Bike.objects.create(bike_id="BIKE_01")
+        self.admin = BikeAdmin(Bike, AdminSite())
+        self.factory = RequestFactory()
+
+    def _admin_request(self):
+        request = self.factory.post("/admin/lottery/bike/")
+        request.session = self.client.session
+        request._messages = FallbackStorage(request)
+        return request
+
+    def test_admin_actions_generate_command_id_and_can_be_acked(self):
+        qs = Bike.objects.filter(pk=self.bike.pk)
+        req = self._admin_request()
+
+        for action, expected_cmd in (
+            (self.admin.unlock_5_mins, "UNLOCK"),
+            (self.admin.turn_lights_off, "LIGHT_OFF"),
+            (self.admin.turn_lights_on, "LIGHT_ON"),
+            (self.admin.beep_find_bike, "FIND"),
+            (self.admin.silence_find_bike, "SILENCE"),
+            (self.admin.lock_bikes_now, "LOCK"),
+        ):
+            action(req, qs)
+            self.bike.refresh_from_db()
+            self.assertEqual(self.bike.pending_command, expected_cmd)
+            self.assertTrue(self.bike.pending_command_id)
+
+            cmd_id = self.bike.pending_command_id
+            ack = self.client.get(
+                reverse("esp32_sync_api", args=[self.bike.bike_id]),
+                {"ack": cmd_id},
+            )
+            self.bike.refresh_from_db()
+            self.assertEqual(ack.status_code, 200)
+            self.assertEqual(self.bike.pending_command, "")
+            self.assertEqual(self.bike.pending_command_id, "")
+
+    def test_light_and_find_actions_do_not_overwrite_pending_unlock(self):
+        qs = Bike.objects.filter(pk=self.bike.pk)
+        req = self._admin_request()
+
+        self.admin.unlock_5_mins(req, qs)
+        self.bike.refresh_from_db()
+        unlock_cmd_id = self.bike.pending_command_id
+
+        self.admin.turn_lights_off(req, qs)
+        self.bike.refresh_from_db()
+        self.assertEqual(self.bike.pending_command, "UNLOCK")
+        self.assertEqual(self.bike.pending_command_id, unlock_cmd_id)
+        self.assertFalse(self.bike.light_enabled)
+
+        self.admin.beep_find_bike(req, qs)
+        self.bike.refresh_from_db()
+        self.assertEqual(self.bike.pending_command, "UNLOCK")
+        self.assertEqual(self.bike.pending_command_id, unlock_cmd_id)
+
+        sync = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id]))
+        self.assertEqual(sync.json()["command"], "UNLOCK")
+        self.assertFalse(sync.json()["light_enabled"])

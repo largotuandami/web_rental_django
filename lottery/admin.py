@@ -1,5 +1,7 @@
 import json
+import uuid
 from django.contrib import admin, messages
+from django.db import transaction
 from django.utils.html import format_html
 from django.conf import settings
 from .models import Bike, Geofence, GeofenceEvent, PaymentLog
@@ -90,37 +92,44 @@ class BikeAdmin(admin.ModelAdmin):
     # --- CÁC NÚT BẤM ĐÃ BỌC BẮT LỖI AN TOÀN ---
     # Trong file admin.py, sửa lại các action của BikeAdmin như sau:
 
+    def _queue_admin_unlock(self, request, queryset, seconds, label):
+        for bike_obj in queryset:
+            with transaction.atomic():
+                bike = Bike.objects.select_for_update().get(pk=bike_obj.pk)
+                added_seconds = bike.add_rental_time(seconds)
+                if added_seconds <= 0:
+                    self.message_user(
+                        request,
+                        f"Xe {bike.bike_id} đã hết hạn mức PIN hôm nay.",
+                        messages.WARNING,
+                    )
+                    continue
+                if bike.pending_command == "UNLOCK":
+                    bike.pending_duration += added_seconds
+                else:
+                    bike.pending_duration = added_seconds
+                bike.pending_command = "UNLOCK"
+                bike.pending_command_id = uuid.uuid4().hex
+                bike.light_enabled = True
+                bike.save(update_fields=(
+                    "pending_command",
+                    "pending_duration",
+                    "pending_command_id",
+                    "light_enabled",
+                ))
+            self.message_user(
+                request,
+                f"Đã xếp lệnh mở khóa {label} cho xe {bike.bike_id}!",
+                messages.SUCCESS,
+            )
+
     @admin.action(description="🔓 Mở khóa / Cộng thêm 5 Phút (Cứu hộ)")
     def unlock_5_mins(self, request, queryset):
-        for bike in queryset:
-            added_seconds = bike.add_rental_time(300)
-            if added_seconds <= 0:
-                self.message_user(
-                    request,
-                    f"Xe {bike.bike_id} đã hết hạn mức PIN hôm nay.",
-                    messages.WARNING,
-                )
-                continue
-            bike.pending_command = "UNLOCK"
-            bike.pending_duration += added_seconds
-            bike.save(update_fields=("pending_command", "pending_duration"))
-            self.message_user(request, f"Đã xếp lệnh mở khóa 5 phút cho xe {bike.bike_id}!", messages.SUCCESS)
+        self._queue_admin_unlock(request, queryset, 300, "5 phút")
 
     @admin.action(description="🔓 Mở khóa / Cộng thêm 30 Phút (Thu tiền mặt)")
     def unlock_30_mins(self, request, queryset):
-        for bike in queryset:
-            added_seconds = bike.add_rental_time(1800)
-            if added_seconds <= 0:
-                self.message_user(
-                    request,
-                    f"Xe {bike.bike_id} đã hết hạn mức PIN hôm nay.",
-                    messages.WARNING,
-                )
-                continue
-            bike.pending_command = "UNLOCK"
-            bike.pending_duration += added_seconds
-            bike.save(update_fields=("pending_command", "pending_duration"))
-            self.message_user(request, f"Đã xếp lệnh mở khóa 30 phút cho xe {bike.bike_id}!", messages.SUCCESS)
+        self._queue_admin_unlock(request, queryset, 1800, "30 phút")
 
     @admin.action(description="🔄 Reset hạn mức PIN về 90 phút hôm nay")
     def reset_daily_rental_time(self, request, queryset):
@@ -138,34 +147,100 @@ class BikeAdmin(admin.ModelAdmin):
 
     @admin.action(description="🔒 KHÓA XE KHẨN CẤP NGAY LẬP TỨC")
     def lock_bikes_now(self, request, queryset):
-        for bike in queryset:
-            bike.pending_command = "LOCK"
-            bike.pending_duration = 0
-            bike.light_enabled = False
-            bike.lock_immediately()
+        for bike_obj in queryset:
+            with transaction.atomic():
+                bike = Bike.objects.select_for_update().get(pk=bike_obj.pk)
+                bike.pending_command = "LOCK"
+                bike.pending_duration = 0
+                bike.pending_command_id = uuid.uuid4().hex
+                bike.light_enabled = False
+                bike.lock_immediately()
             self.message_user(request, f"Đã phát lệnh KHÓA KHẨN CẤP xe {bike.bike_id}!", messages.WARNING)
 
     @admin.action(description="🔊 Bật còi tìm xe trong bãi")
     def beep_find_bike(self, request, queryset):
-        for bike in queryset:
-            bike.pending_command = "FIND"
-            bike.pending_duration = 0
-            bike.save()
+        for bike_obj in queryset:
+            with transaction.atomic():
+                bike = Bike.objects.select_for_update().get(pk=bike_obj.pk)
+                if bike.pending_command in ("UNLOCK", "LOCK"):
+                    self.message_user(
+                        request,
+                        f"Xe {bike.bike_id} đang có lệnh {bike.pending_command} chờ ESP32 xác nhận; vui lòng thử lại sau vài giây.",
+                        messages.WARNING,
+                    )
+                    continue
+                bike.pending_command = "FIND"
+                bike.pending_duration = 0
+                bike.pending_command_id = uuid.uuid4().hex
+                bike.save(update_fields=("pending_command", "pending_duration", "pending_command_id"))
             self.message_user(request, f"Đã phát lệnh còi xe {bike.bike_id}!", messages.INFO)
 
     @admin.action(description="🔇 Tắt còi tìm xe trong bãi")
     def silence_find_bike(self, request, queryset):
-        updated = queryset.update(pending_command="SILENCE", pending_duration=0)
-        self.message_user(request, f"Đã xếp lệnh tắt còi cho {updated} xe.", messages.INFO)
+        updated = 0
+        skipped = []
+        for bike_obj in queryset:
+            with transaction.atomic():
+                bike = Bike.objects.select_for_update().get(pk=bike_obj.pk)
+                if bike.pending_command in ("UNLOCK", "LOCK"):
+                    skipped.append(bike.bike_id)
+                    continue
+                bike.pending_command = "SILENCE"
+                bike.pending_duration = 0
+                bike.pending_command_id = uuid.uuid4().hex
+                bike.save(update_fields=("pending_command", "pending_duration", "pending_command_id"))
+                updated += 1
+        if updated:
+            self.message_user(request, f"Đã xếp lệnh tắt còi cho {updated} xe.", messages.INFO)
+        if skipped:
+            self.message_user(
+                request,
+                f"Bỏ qua {', '.join(skipped)} vì đang có lệnh UNLOCK/LOCK chờ ESP32 xác nhận.",
+                messages.WARNING,
+            )
 
     @admin.action(description="💡 Bật đèn xe (GPIO5)")
     def turn_lights_on(self, request, queryset):
-        updated = queryset.update(light_enabled=True, pending_command="LIGHT_ON")
+        updated = 0
+        for bike_obj in queryset:
+            with transaction.atomic():
+                bike = Bike.objects.select_for_update().get(pk=bike_obj.pk)
+                bike.light_enabled = True
+                if bike.pending_command in ("UNLOCK", "LOCK"):
+                    bike.save(update_fields=("light_enabled",))
+                else:
+                    bike.pending_command = "LIGHT_ON"
+                    bike.pending_duration = 0
+                    bike.pending_command_id = uuid.uuid4().hex
+                    bike.save(update_fields=(
+                        "light_enabled",
+                        "pending_command",
+                        "pending_duration",
+                        "pending_command_id",
+                    ))
+                updated += 1
         self.message_user(request, f"Đã xếp lệnh bật đèn cho {updated} xe.", messages.SUCCESS)
 
     @admin.action(description="💡 Tắt đèn xe (GPIO5)")
     def turn_lights_off(self, request, queryset):
-        updated = queryset.update(light_enabled=False, pending_command="LIGHT_OFF")
+        updated = 0
+        for bike_obj in queryset:
+            with transaction.atomic():
+                bike = Bike.objects.select_for_update().get(pk=bike_obj.pk)
+                bike.light_enabled = False
+                if bike.pending_command in ("UNLOCK", "LOCK"):
+                    bike.save(update_fields=("light_enabled",))
+                else:
+                    bike.pending_command = "LIGHT_OFF"
+                    bike.pending_duration = 0
+                    bike.pending_command_id = uuid.uuid4().hex
+                    bike.save(update_fields=(
+                        "light_enabled",
+                        "pending_command",
+                        "pending_duration",
+                        "pending_command_id",
+                    ))
+                updated += 1
         self.message_user(request, f"Đã xếp lệnh tắt đèn cho {updated} xe.", messages.INFO)
 
 
