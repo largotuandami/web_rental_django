@@ -14,6 +14,7 @@ from django.db import IntegrityError, transaction
 from .models import Bike, Geofence, GeofenceEvent, PaymentLog
 
 BANK_ID = "TPB"                  # Mã ngân hàng của bạn
+BANK_ACQ_ID = 970423             # Mã BIN NAPAS của TPBank
 ACCOUNT_NO = "37312101986"       # Số tài khoản của bạn
 ACCOUNT_NAME = "DO NGOC TUAN"   # Tên chủ tài khoản
 SEPAY_API_KEY = "Tuan.m12345*"
@@ -124,8 +125,8 @@ def rent_bike_view(request, bike_id):
         0,
     )
     transfer_content = f"THUEXE {clean_bike_id}"
-    qr_url = f"/api/qr/{bike.bike_id}/?amount={amount}"
-    qr_download_url = f"/api/qr/{bike.bike_id}/?amount={amount}&download=1"
+    qr_url = f"/api/qr/{bike.bike_id}/?amount={amount}&v=2"
+    qr_download_url = f"/api/qr/{bike.bike_id}/?amount={amount}&v=2&download=1"
 
     # Lấy số giây hiện tại lúc khách vừa mở trang web (để so sánh khi có tiền mới vào)
     from django.utils import timezone
@@ -748,35 +749,42 @@ def bike_status_api(request, bike_id):
     })
 
 
-def _extract_png_from_vietqr_response(raw_bytes):
-    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        return raw_bytes, "image/png"
-    if raw_bytes.startswith(b"\xff\xd8\xff"):
-        return raw_bytes, "image/jpeg"
-    text = raw_bytes.decode("utf-8", errors="ignore")
-    match = re.search(r"data:image/(png|jpeg);base64,([A-Za-z0-9+/=]+)", text)
-    if match:
-        img_type = match.group(1)
-        return base64.b64decode(match.group(2)), f"image/{img_type}"
-    return raw_bytes, "image/svg+xml"
-
-
-@lru_cache(maxsize=64)
-def _fetch_vietqr_png(clean_bike_id, amount):
-    transfer_content = f"THUEXE {clean_bike_id}"
-    encoded_content = urllib.parse.quote(transfer_content)
-    encoded_name = urllib.parse.quote(ACCOUNT_NAME)
-    vietqr_url = (
-        f"https://img.vietqr.io/image/{BANK_ID}-{ACCOUNT_NO}-compact2.png"
-        f"?amount={amount}&addInfo={encoded_content}&accountName={encoded_name}"
+def _decode_vietqr_data_url(qr_data_url):
+    match = re.match(
+        r"^data:image/(png|jpeg);base64,([A-Za-z0-9+/=\s]+)$",
+        str(qr_data_url or "").strip(),
     )
+    if not match:
+        raise ValueError("Invalid VietQR qrDataURL")
+    img_type = match.group(1)
+    return base64.b64decode(match.group(2)), f"image/{img_type}"
+
+
+@lru_cache(maxsize=128)
+def _fetch_vietqr_png(clean_bike_id, amount):
+    payload = json.dumps({
+        "accountNo": ACCOUNT_NO,
+        "accountName": ACCOUNT_NAME,
+        "acqId": BANK_ACQ_ID,
+        "amount": amount,
+        "addInfo": f"THUEXE {clean_bike_id}",
+        "format": "text",
+        "template": "compact2",
+    }).encode("utf-8")
     req = urllib.request.Request(
-        vietqr_url,
-        headers={"User-Agent": "Mozilla/5.0"},
+        "https://api.vietqr.io/v2/generate",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        },
+        method="POST",
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
-        raw = resp.read()
-    return _extract_png_from_vietqr_response(raw)
+        result = json.loads(resp.read().decode("utf-8"))
+    if result.get("code") != "00":
+        raise RuntimeError(f"VietQR error: {result.get('desc')}")
+    return _decode_vietqr_data_url(result["data"]["qrDataURL"])
 
 
 def bike_qr_image_api(request, bike_id):
