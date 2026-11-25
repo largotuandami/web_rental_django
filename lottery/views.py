@@ -199,14 +199,21 @@ def rent_bike_view(request, bike_id):
                 display: inline-block;
                 min-width: 126px;
                 padding: 12px 13px;
-                background: #087df5;
-                color: white;
+                background: #e9ecef;
+                color: #333;
+                border: 1px solid #ced4da;
                 text-decoration: none;
                 border-radius: 7px;
                 font-size: 16px;
                 font-weight: bold;
             }}
-            .btn:hover {{ background: #0568d0; }}
+            .btn:hover {{ background: #dde2e6; }}
+            .btn.btn-active {{
+                background: #087df5;
+                color: white;
+                border-color: #087df5;
+            }}
+            .btn.btn-active:hover {{ background: #0568d0; }}
             .qr-image {{
                 display: block;
                 width: min(100%, 280px);
@@ -278,7 +285,7 @@ def rent_bike_view(request, bike_id):
                 <p class="package-label">Bấm chọn gói thời gian:</p>
                 <div class="package-options">
                     {"".join(
-                        f'<a class="btn" href="?amount={package_amount}">{minutes} Phút ({package_amount:,}đ)</a>'
+                        f'<a class="btn{" btn-active" if package_amount == amount else ""}" href="?amount={package_amount}">{minutes} Phút ({package_amount:,}đ)</a>'
                         for minutes, package_amount in qr_packages
                     )}
                 </div>
