@@ -1,10 +1,13 @@
+import base64
+from functools import lru_cache
 import json
 import re
 import urllib.parse
+import urllib.request
 import uuid
 import hashlib
 from datetime import timedelta
-from django.http import JsonResponse, HttpResponse
+from django.http import JsonResponse, HttpResponse, HttpResponseRedirect
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.db import IntegrityError, transaction
@@ -121,10 +124,8 @@ def rent_bike_view(request, bike_id):
         0,
     )
     transfer_content = f"THUEXE {clean_bike_id}"
-
-    encoded_content = urllib.parse.quote(transfer_content)
-    encoded_name = urllib.parse.quote(ACCOUNT_NAME)
-    qr_url = f"https://img.vietqr.io/image/{BANK_ID}-{ACCOUNT_NO}-compact2.png?amount={amount}&addInfo={encoded_content}&accountName={encoded_name}"
+    qr_url = f"/api/qr/{bike.bike_id}/?amount={amount}"
+    qr_download_url = f"/api/qr/{bike.bike_id}/?amount={amount}&download=1"
 
     # Lấy số giây hiện tại lúc khách vừa mở trang web (để so sánh khi có tiền mới vào)
     from django.utils import timezone
@@ -336,69 +337,31 @@ def rent_bike_view(request, bike_id):
                 if (navigator.vibrate) navigator.vibrate([300, 100, 300, 100, 300]);
             }}
 
-            // Bấm giữ mã QR để tải ảnh PNG về điện thoại
+            // Bấm giữ mã QR để tải ảnh PNG thật về điện thoại
             (function setupQrLongPress() {{
                 const qrImg = document.getElementById("qr-image");
                 const qrStatus = document.getElementById("qr-save-status");
                 if (!qrImg) return;
 
-                const qrUrl = "{qr_url}";
+                const downloadUrl = "{qr_download_url}";
                 const fileName = "VietQR_{clean_bike_id}_{amount}.png";
-                let qrPngBlob = null;
                 let pressTimer = null;
                 let startX = 0;
                 let startY = 0;
 
-                function base64ToPngBlob(b64) {{
-                    const binary = atob(b64);
-                    const bytes = new Uint8Array(binary.length);
-                    for (let i = 0; i < binary.length; i++) {{
-                        bytes[i] = binary.charCodeAt(i);
-                    }}
-                    return new Blob([bytes], {{ type: "image/png" }});
-                }}
-
-                async function fetchQrPngBlob() {{
-                    if (qrPngBlob) return qrPngBlob;
-                    const res = await fetch(qrUrl, {{ mode: "cors", cache: "no-store" }});
-                    if (!res.ok) throw new Error("HTTP " + res.status);
-                    const ct = (res.headers.get("content-type") || "").toLowerCase();
-                    if (ct.includes("svg")) {{
-                        const svgText = await res.text();
-                        const m = svgText.match(/data:image\/png;base64,([A-Za-z0-9+/=]+)/);
-                        if (m && m[1]) {{
-                            qrPngBlob = base64ToPngBlob(m[1]);
-                            return qrPngBlob;
-                        }}
-                        return new Blob([svgText], {{ type: "image/svg+xml" }});
-                    }}
-                    qrPngBlob = await res.blob();
-                    return qrPngBlob;
-                }}
-
-                // Tải sẵn PNG ở nền để khi khách bấm giữ là tải xuống ngay lập tức
-                fetchQrPngBlob().catch(() => {{}});
-
-                async function downloadQr() {{
-                    try {{
-                        const blob = await fetchQrPngBlob();
-                        const blobUrl = URL.createObjectURL(blob);
-                        const a = document.createElement("a");
-                        a.href = blobUrl;
-                        a.download = fileName;
-                        document.body.appendChild(a);
-                        a.click();
-                        document.body.removeChild(a);
-                        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-                        if (navigator.vibrate) navigator.vibrate(50);
-                        if (qrStatus) {{
-                            qrStatus.innerText = "✅ Đã tải ảnh mã QR về điện thoại!";
-                            setTimeout(() => {{
-                                qrStatus.innerText = "👆 Bấm giữ vào mã QR để tải ảnh về điện thoại";
-                            }}, 2500);
-                        }}
-                    }} catch (e) {{
-                        window.open(qrUrl, "_blank");
+                function downloadQr() {{
+                    const a = document.createElement("a");
+                    a.href = downloadUrl;
+                    a.download = fileName;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    if (navigator.vibrate) navigator.vibrate(50);
+                    if (qrStatus) {{
+                        qrStatus.innerText = "✅ Đang tải ảnh mã QR về điện thoại...";
+                        setTimeout(() => {{
+                            qrStatus.innerText = "👆 Bấm giữ vào mã QR để tải ảnh về điện thoại";
+                        }}, 2500);
                     }}
                 }}
 
@@ -416,7 +379,7 @@ def rent_bike_view(request, bike_id):
                     pressTimer = setTimeout(() => {{
                         pressTimer = null;
                         downloadQr();
-                    }}, 500);
+                    }}, 550);
                 }}
 
                 qrImg.addEventListener("touchstart", (e) => {{
@@ -783,3 +746,68 @@ def bike_status_api(request, bike_id):
         "remaining_seconds": remaining_seconds,
         "esp32_confirmed": not bool(bike.pending_command) and not bool(bike.pending_command_id),
     })
+
+
+def _extract_png_from_vietqr_response(raw_bytes):
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return raw_bytes, "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return raw_bytes, "image/jpeg"
+    text = raw_bytes.decode("utf-8", errors="ignore")
+    match = re.search(r"data:image/(png|jpeg);base64,([A-Za-z0-9+/=]+)", text)
+    if match:
+        img_type = match.group(1)
+        return base64.b64decode(match.group(2)), f"image/{img_type}"
+    return raw_bytes, "image/svg+xml"
+
+
+@lru_cache(maxsize=64)
+def _fetch_vietqr_png(clean_bike_id, amount):
+    transfer_content = f"THUEXE {clean_bike_id}"
+    encoded_content = urllib.parse.quote(transfer_content)
+    encoded_name = urllib.parse.quote(ACCOUNT_NAME)
+    vietqr_url = (
+        f"https://img.vietqr.io/image/{BANK_ID}-{ACCOUNT_NO}-compact2.png"
+        f"?amount={amount}&addInfo={encoded_content}&accountName={encoded_name}"
+    )
+    req = urllib.request.Request(
+        vietqr_url,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read()
+    return _extract_png_from_vietqr_response(raw)
+
+
+def bike_qr_image_api(request, bike_id):
+    bike = _get_bike(bike_id)
+    if bike is None:
+        return HttpResponse("Bike not found", status=404)
+
+    clean_bike_id = bike.bike_id.replace("_", "")
+    try:
+        amount = max(0, int(request.GET.get("amount", 20000)))
+    except (TypeError, ValueError):
+        amount = 20000
+    if amount <= 0:
+        amount = 20000
+
+    try:
+        image_bytes, content_type = _fetch_vietqr_png(clean_bike_id, amount)
+    except Exception:
+        transfer_content = f"THUEXE {clean_bike_id}"
+        encoded_content = urllib.parse.quote(transfer_content)
+        encoded_name = urllib.parse.quote(ACCOUNT_NAME)
+        return HttpResponseRedirect(
+            f"https://img.vietqr.io/image/{BANK_ID}-{ACCOUNT_NO}-compact2.png"
+            f"?amount={amount}&addInfo={encoded_content}&accountName={encoded_name}"
+        )
+
+    ext = "jpg" if content_type == "image/jpeg" else "png"
+    disposition = "attachment" if request.GET.get("download") == "1" else "inline"
+    response = HttpResponse(image_bytes, content_type=content_type)
+    response["Content-Disposition"] = (
+        f'{disposition}; filename="VietQR_{clean_bike_id}_{amount}.{ext}"'
+    )
+    response["Cache-Control"] = "public, max-age=3600"
+    return response

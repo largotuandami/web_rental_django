@@ -9,7 +9,7 @@ import json
 
 from .admin import BikeAdmin
 from .models import DAILY_RENTAL_LIMIT_SECONDS, Bike, PaymentLog
-from .views import _available_qr_packages, rental_duration_for_amount
+from .views import _available_qr_packages, _extract_png_from_vietqr_response, rental_duration_for_amount
 
 
 class DailyRentalLimitTests(TestCase):
@@ -197,3 +197,17 @@ class AdminCommandAckTests(TestCase):
         sync = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id]))
         self.assertEqual(sync.json()["command"], "UNLOCK")
         self.assertFalse(sync.json()["light_enabled"])
+
+
+class VietQrPngExtractionTests(TestCase):
+    def test_extracts_real_png_bytes_from_vietqr_svg_wrapper(self):
+        import base64
+        sample_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        b64 = base64.b64encode(sample_png).decode("ascii")
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,{b64}"/></svg>'
+        ).encode("utf-8")
+
+        extracted, content_type = _extract_png_from_vietqr_response(svg)
+        self.assertEqual(content_type, "image/png")
+        self.assertEqual(extracted, sample_png)
