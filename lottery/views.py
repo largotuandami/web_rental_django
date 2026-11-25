@@ -220,6 +220,15 @@ def rent_bike_view(request, bike_id):
                 margin: 27px auto 0;
                 border: 1px solid #264a85;
                 border-radius: 0;
+                user-select: none;
+                -webkit-user-select: none;
+                cursor: pointer;
+            }}
+            .qr-hint {{
+                margin: 10px 0 0;
+                color: #087df5;
+                font-size: 14px;
+                font-weight: bold;
             }}
             .waiting-message {{
                 margin: 28px 0 0;
@@ -290,7 +299,8 @@ def rent_bike_view(request, bike_id):
                     )}
                 </div>
                 {(
-                    f'<img class="qr-image" src="{qr_url}" alt="Mã VietQR" />'
+                    f'<img id="qr-image" class="qr-image" src="{qr_url}" alt="Mã VietQR" />'
+                    f'<p id="qr-save-status" class="qr-hint">👆 Bấm giữ vào mã QR để tải ảnh về điện thoại</p>'
                     f'<p class="waiting-message">⏳ Đang chờ thanh toán...'
                     f'<small>QR này có giá {amount:,}đ, tương ứng {selected_minutes} phút.</small></p>'
                     if selected_minutes > 0
@@ -325,6 +335,108 @@ def rent_bike_view(request, bike_id):
 
                 if (navigator.vibrate) navigator.vibrate([300, 100, 300, 100, 300]);
             }}
+
+            // Bấm giữ mã QR để tải ảnh PNG về điện thoại
+            (function setupQrLongPress() {{
+                const qrImg = document.getElementById("qr-image");
+                const qrStatus = document.getElementById("qr-save-status");
+                if (!qrImg) return;
+
+                const qrUrl = "{qr_url}";
+                const fileName = "VietQR_{clean_bike_id}_{amount}.png";
+                let qrPngBlob = null;
+                let pressTimer = null;
+                let startX = 0;
+                let startY = 0;
+
+                function base64ToPngBlob(b64) {{
+                    const binary = atob(b64);
+                    const bytes = new Uint8Array(binary.length);
+                    for (let i = 0; i < binary.length; i++) {{
+                        bytes[i] = binary.charCodeAt(i);
+                    }}
+                    return new Blob([bytes], {{ type: "image/png" }});
+                }}
+
+                async function fetchQrPngBlob() {{
+                    if (qrPngBlob) return qrPngBlob;
+                    const res = await fetch(qrUrl, {{ mode: "cors", cache: "no-store" }});
+                    if (!res.ok) throw new Error("HTTP " + res.status);
+                    const ct = (res.headers.get("content-type") || "").toLowerCase();
+                    if (ct.includes("svg")) {{
+                        const svgText = await res.text();
+                        const m = svgText.match(/data:image\/png;base64,([A-Za-z0-9+/=]+)/);
+                        if (m && m[1]) {{
+                            qrPngBlob = base64ToPngBlob(m[1]);
+                            return qrPngBlob;
+                        }}
+                        return new Blob([svgText], {{ type: "image/svg+xml" }});
+                    }}
+                    qrPngBlob = await res.blob();
+                    return qrPngBlob;
+                }}
+
+                // Tải sẵn PNG ở nền để khi khách bấm giữ là tải xuống ngay lập tức
+                fetchQrPngBlob().catch(() => {{}});
+
+                async function downloadQr() {{
+                    try {{
+                        const blob = await fetchQrPngBlob();
+                        const blobUrl = URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        a.href = blobUrl;
+                        a.download = fileName;
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+                        if (navigator.vibrate) navigator.vibrate(50);
+                        if (qrStatus) {{
+                            qrStatus.innerText = "✅ Đã tải ảnh mã QR về điện thoại!";
+                            setTimeout(() => {{
+                                qrStatus.innerText = "👆 Bấm giữ vào mã QR để tải ảnh về điện thoại";
+                            }}, 2500);
+                        }}
+                    }} catch (e) {{
+                        window.open(qrUrl, "_blank");
+                    }}
+                }}
+
+                function cancelPress() {{
+                    if (pressTimer) {{
+                        clearTimeout(pressTimer);
+                        pressTimer = null;
+                    }}
+                }}
+
+                function startPress(x, y) {{
+                    cancelPress();
+                    startX = x;
+                    startY = y;
+                    pressTimer = setTimeout(() => {{
+                        pressTimer = null;
+                        downloadQr();
+                    }}, 500);
+                }}
+
+                qrImg.addEventListener("touchstart", (e) => {{
+                    if (e.touches.length === 1) {{
+                        startPress(e.touches[0].clientX, e.touches[0].clientY);
+                    }}
+                }}, {{ passive: true }});
+                qrImg.addEventListener("touchmove", (e) => {{
+                    if (!pressTimer || e.touches.length !== 1) return;
+                    const dx = Math.abs(e.touches[0].clientX - startX);
+                    const dy = Math.abs(e.touches[0].clientY - startY);
+                    if (dx > 12 || dy > 12) cancelPress();
+                }}, {{ passive: true }});
+                qrImg.addEventListener("touchend", cancelPress);
+                qrImg.addEventListener("touchcancel", cancelPress);
+
+                qrImg.addEventListener("mousedown", (e) => startPress(e.clientX, e.clientY));
+                qrImg.addEventListener("mouseup", cancelPress);
+                qrImg.addEventListener("mouseleave", cancelPress);
+            }})();
 
             // Đếm ngược từng giây trên màn hình
             setInterval(() => {{
