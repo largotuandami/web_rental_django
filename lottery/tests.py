@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.contrib.admin.sites import AdminSite
 from django.contrib.messages.storage.fallback import FallbackStorage
@@ -8,7 +8,7 @@ from django.urls import reverse
 import json
 
 from .admin import BikeAdmin
-from .models import BankAccountConfig, DAILY_RENTAL_LIMIT_SECONDS, Bike, PaymentLog
+from .models import BankAccountConfig, DAILY_RENTAL_LIMIT_SECONDS, Bike, GeofenceEvent, PaymentLog
 from .views import _available_qr_packages, _decode_vietqr_data_url, rental_duration_for_amount
 
 
@@ -248,3 +248,30 @@ class BankAccountConfigTests(TestCase):
         html2 = self.client.get(reverse("rent_bike", args=[bike.bike_id])).content.decode()
         self.assertIn(f"v={new_cfg.qr_version()}", html2)
         self.assertNotEqual(cfg.qr_version(), new_cfg.qr_version())
+
+
+class LocalTimezoneFormattingTests(TestCase):
+    def test_geofence_gps_and_payment_strings_use_vietnam_localtime(self):
+        utc_dt = datetime(2026, 11, 27, 14, 15, tzinfo=dt_timezone.utc)  # 21:15 Asia/Ho_Chi_Minh
+        bike = Bike.objects.create(
+            bike_id="BIKE_01",
+            latitude=21.0,
+            longitude=105.8,
+            last_gps_at=utc_dt,
+        )
+        event = GeofenceEvent.objects.create(
+            bike=bike, latitude=21.0, longitude=105.8, is_inside=False
+        )
+        GeofenceEvent.objects.filter(pk=event.pk).update(created_at=utc_dt)
+        event.refresh_from_db()
+
+        payment = PaymentLog.objects.create(
+            bike=bike, amount=20000, duration_sec=600, content="THUEXE BIKE01"
+        )
+        PaymentLog.objects.filter(pk=payment.pk).update(created_at=utc_dt)
+        payment.refresh_from_db()
+
+        admin_obj = BikeAdmin(Bike, AdminSite())
+        self.assertIn("27/11 21:15", admin_obj.gps_location(bike))
+        self.assertIn("27/11 21:15", str(event))
+        self.assertIn("21:15 27/11", str(payment))

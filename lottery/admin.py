@@ -2,6 +2,7 @@ import json
 import uuid
 from django.contrib import admin, messages
 from django.db import transaction
+from django.utils import timezone
 from django.utils.html import format_html
 from django.conf import settings
 from .models import BankAccountConfig, Bike, Geofence, GeofenceEvent, PaymentLog
@@ -83,7 +84,8 @@ class BikeAdmin(admin.ModelAdmin):
         longitude = f"{obj.longitude:.6f}"
         maps_url = f"https://www.google.com/maps?q={latitude},{longitude}"
         if obj.last_gps_at:
-            label = f"{latitude}, {longitude} ({obj.last_gps_at:%d/%m %H:%M})"
+            local_gps_at = timezone.localtime(obj.last_gps_at)
+            label = f"{latitude}, {longitude} ({local_gps_at:%d/%m %H:%M})"
         else:
             label = f"{latitude}, {longitude}"
         return format_html('<a href="{}" target="_blank" rel="noopener">{}</a>', maps_url, label)

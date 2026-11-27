@@ -125,7 +125,8 @@ class PaymentLog(models.Model):
     created_at = models.DateTimeField("Thời gian", auto_now_add=True)
 
     def __str__(self):
-        return f"{self.bike.bike_id} - {self.amount}đ ({self.created_at.strftime('%H:%M %d/%m')})"
+        local_created = timezone.localtime(self.created_at)
+        return f"{self.bike.bike_id} - {self.amount}đ ({local_created.strftime('%H:%M %d/%m')})"
 
 
 class Geofence(models.Model):
@@ -154,7 +155,8 @@ class GeofenceEvent(models.Model):
 
     def __str__(self):
         state = "Trong vùng" if self.is_inside else "Ngoài vùng"
-        return f"{self.bike.bike_id} - {state} ({self.created_at:%d/%m %H:%M})"
+        local_created = timezone.localtime(self.created_at)
+        return f"{self.bike.bike_id} - {state} ({local_created:%d/%m %H:%M})"
 
 
 class BankAccountConfig(models.Model):
