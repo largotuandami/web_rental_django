@@ -4,7 +4,7 @@ from django.contrib import admin, messages
 from django.db import transaction
 from django.utils.html import format_html
 from django.conf import settings
-from .models import Bike, Geofence, GeofenceEvent, PaymentLog
+from .models import BankAccountConfig, Bike, Geofence, GeofenceEvent, PaymentLog
 
 MQTT_BROKER = "broker.emqx.io"
 MQTT_PORT = 1883
@@ -267,3 +267,11 @@ class GeofenceEventAdmin(admin.ModelAdmin):
     list_display = ("bike", "is_inside", "latitude", "longitude", "created_at")
     list_filter = ("is_inside", "bike", "created_at")
     readonly_fields = ("bike", "latitude", "longitude", "is_inside", "created_at")
+
+
+@admin.register(BankAccountConfig)
+class BankAccountConfigAdmin(admin.ModelAdmin):
+    list_display = ("bank_code", "account_no", "account_name", "acq_id", "is_active", "updated_at")
+    list_filter = ("is_active", "bank_code")
+    fields = ("bank_code", "account_no", "account_name", "is_active", "acq_id", "updated_at")
+    readonly_fields = ("acq_id", "updated_at")

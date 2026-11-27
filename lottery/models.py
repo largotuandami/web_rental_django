@@ -1,8 +1,38 @@
-from django.db import models
+from django.db import OperationalError, ProgrammingError, models
 from django.utils import timezone
 from datetime import timedelta
+import hashlib
 
 DAILY_RENTAL_LIMIT_SECONDS = 90 * 60
+
+VIETQR_BANK_BINS = {
+    "TPB": ("TPBank", 970423),
+    "VCB": ("Vietcombank", 970436),
+    "MB": ("MB Bank", 970422),
+    "TCB": ("Techcombank", 970407),
+    "BIDV": ("BIDV", 970418),
+    "ICB": ("VietinBank", 970415),
+    "ACB": ("ACB", 970416),
+    "VPB": ("VPBank", 970432),
+    "VBA": ("Agribank", 970405),
+    "STB": ("Sacombank", 970403),
+    "VIB": ("VIB", 970441),
+    "HDB": ("HDBank", 970437),
+    "OCB": ("OCB", 970448),
+    "SHB": ("SHB", 970443),
+    "MSB": ("MSB", 970426),
+    "EIB": ("Eximbank", 970431),
+    "LPB": ("LPBank", 970449),
+    "SCB": ("SCB", 970429),
+    "CAKE": ("CAKE by VPBank", 546034),
+    "UBANK": ("Ubank by VPBank", 546035),
+    "TIMO": ("Timo", 963388),
+}
+
+VIETQR_BANK_CHOICES = [
+    (code, f"{name} ({code} - {bin_code})")
+    for code, (name, bin_code) in VIETQR_BANK_BINS.items()
+]
 
 
 class Bike(models.Model):
@@ -125,3 +155,67 @@ class GeofenceEvent(models.Model):
     def __str__(self):
         state = "Trong vùng" if self.is_inside else "Ngoài vùng"
         return f"{self.bike.bike_id} - {state} ({self.created_at:%d/%m %H:%M})"
+
+
+class BankAccountConfig(models.Model):
+    bank_code = models.CharField(
+        "Ngân hàng",
+        max_length=20,
+        choices=VIETQR_BANK_CHOICES,
+        default="TPB",
+    )
+    acq_id = models.PositiveIntegerField(
+        "Mã BIN NAPAS",
+        default=970423,
+        help_text="Tự động cập nhật theo ngân hàng đã chọn.",
+    )
+    account_no = models.CharField("Số tài khoản", max_length=40, default="37312101986")
+    account_name = models.CharField(
+        "Tên chủ tài khoản (không dấu)",
+        max_length=100,
+        default="DO NGOC TUAN",
+    )
+    is_active = models.BooleanField("Đang sử dụng", default=True)
+    updated_at = models.DateTimeField("Cập nhật lúc", auto_now=True)
+
+    class Meta:
+        verbose_name = "Tài khoản ngân hàng nhận tiền"
+        verbose_name_plural = "Tài khoản ngân hàng nhận tiền"
+        ordering = ("-is_active", "-updated_at", "-id")
+
+    def save(self, *args, **kwargs):
+        self.account_no = (self.account_no or "").strip()
+        self.account_name = (self.account_name or "").strip().upper()
+        if self.bank_code in VIETQR_BANK_BINS:
+            self.acq_id = VIETQR_BANK_BINS[self.bank_code][1]
+        super().save(*args, **kwargs)
+        if self.is_active:
+            BankAccountConfig.objects.exclude(pk=self.pk).filter(is_active=True).update(
+                is_active=False
+            )
+
+    def qr_version(self):
+        raw = f"{self.bank_code}|{self.acq_id}|{self.account_no}|{self.account_name}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+
+    @classmethod
+    def get_active(cls):
+        try:
+            config = cls.objects.filter(is_active=True).order_by("-updated_at", "-id").first()
+            if config is None:
+                config = cls.objects.order_by("-updated_at", "-id").first()
+        except (OperationalError, ProgrammingError):
+            config = None
+        if config is None:
+            return cls(
+                bank_code="TPB",
+                acq_id=970423,
+                account_no="37312101986",
+                account_name="DO NGOC TUAN",
+                is_active=True,
+            )
+        return config
+
+    def __str__(self):
+        status = "Đang dùng" if self.is_active else "Dự phòng"
+        return f"{self.bank_code} - {self.account_no} ({self.account_name}) [{status}]"

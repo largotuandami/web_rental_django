@@ -8,7 +8,7 @@ from django.urls import reverse
 import json
 
 from .admin import BikeAdmin
-from .models import DAILY_RENTAL_LIMIT_SECONDS, Bike, PaymentLog
+from .models import BankAccountConfig, DAILY_RENTAL_LIMIT_SECONDS, Bike, PaymentLog
 from .views import _available_qr_packages, _decode_vietqr_data_url, rental_duration_for_amount
 
 
@@ -208,3 +208,43 @@ class VietQrPngExtractionTests(TestCase):
         extracted, content_type = _decode_vietqr_data_url(f"data:image/png;base64,{b64}")
         self.assertEqual(content_type, "image/png")
         self.assertEqual(extracted, sample_png)
+
+
+class BankAccountConfigTests(TestCase):
+    def test_switching_bank_auto_updates_bin_and_keeps_single_active(self):
+        first = BankAccountConfig.objects.create(
+            bank_code="TPB",
+            account_no="37312101986",
+            account_name="do ngoc tuan",
+            is_active=True,
+        )
+        self.assertEqual(first.acq_id, 970423)
+        self.assertEqual(first.account_name, "DO NGOC TUAN")
+
+        second = BankAccountConfig.objects.create(
+            bank_code="VCB",
+            account_no="0123456789",
+            account_name="nguyen van a",
+            is_active=True,
+        )
+        first.refresh_from_db()
+        self.assertFalse(first.is_active)
+        self.assertTrue(second.is_active)
+        self.assertEqual(second.acq_id, 970436)
+        self.assertEqual(BankAccountConfig.get_active().pk, second.pk)
+
+    def test_rent_page_qr_url_updates_when_bank_account_changes(self):
+        bike = Bike.objects.create(bike_id="BIKE_01")
+        cfg = BankAccountConfig.get_active()
+        html1 = self.client.get(reverse("rent_bike", args=[bike.bike_id])).content.decode()
+        self.assertIn(f"v={cfg.qr_version()}", html1)
+
+        new_cfg = BankAccountConfig.objects.create(
+            bank_code="MB",
+            account_no="999988887777",
+            account_name="TRAN VAN B",
+            is_active=True,
+        )
+        html2 = self.client.get(reverse("rent_bike", args=[bike.bike_id])).content.decode()
+        self.assertIn(f"v={new_cfg.qr_version()}", html2)
+        self.assertNotEqual(cfg.qr_version(), new_cfg.qr_version())

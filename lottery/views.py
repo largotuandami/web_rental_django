@@ -11,7 +11,7 @@ from django.http import JsonResponse, HttpResponse, HttpResponseRedirect
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.db import IntegrityError, transaction
-from .models import Bike, Geofence, GeofenceEvent, PaymentLog
+from .models import BankAccountConfig, Bike, Geofence, GeofenceEvent, PaymentLog
 
 BANK_ID = "TPB"                  # Mã ngân hàng của bạn
 BANK_ACQ_ID = 970423             # Mã BIN NAPAS của TPBank
@@ -125,8 +125,10 @@ def rent_bike_view(request, bike_id):
         0,
     )
     transfer_content = f"THUEXE {clean_bike_id}"
-    qr_url = f"/api/qr/{bike.bike_id}/?amount={amount}&v=2"
-    qr_download_url = f"/api/qr/{bike.bike_id}/?amount={amount}&v=2&download=1"
+    bank_config = BankAccountConfig.get_active()
+    qr_ver = bank_config.qr_version()
+    qr_url = f"/api/qr/{bike.bike_id}/?amount={amount}&v={qr_ver}"
+    qr_download_url = f"/api/qr/{bike.bike_id}/?amount={amount}&v={qr_ver}&download=1"
 
     # Lấy số giây hiện tại lúc khách vừa mở trang web (để so sánh khi có tiền mới vào)
     from django.utils import timezone
@@ -761,11 +763,11 @@ def _decode_vietqr_data_url(qr_data_url):
 
 
 @lru_cache(maxsize=128)
-def _fetch_vietqr_png(clean_bike_id, amount):
+def _fetch_vietqr_png(bank_code, acq_id, account_no, account_name, clean_bike_id, amount):
     payload = json.dumps({
-        "accountNo": ACCOUNT_NO,
-        "accountName": ACCOUNT_NAME,
-        "acqId": BANK_ACQ_ID,
+        "accountNo": account_no,
+        "accountName": account_name,
+        "acqId": acq_id,
         "amount": amount,
         "addInfo": f"THUEXE {clean_bike_id}",
         "format": "text",
@@ -800,14 +802,22 @@ def bike_qr_image_api(request, bike_id):
     if amount <= 0:
         amount = 20000
 
+    bank_config = BankAccountConfig.get_active()
     try:
-        image_bytes, content_type = _fetch_vietqr_png(clean_bike_id, amount)
+        image_bytes, content_type = _fetch_vietqr_png(
+            bank_config.bank_code,
+            bank_config.acq_id,
+            bank_config.account_no,
+            bank_config.account_name,
+            clean_bike_id,
+            amount,
+        )
     except Exception:
         transfer_content = f"THUEXE {clean_bike_id}"
         encoded_content = urllib.parse.quote(transfer_content)
-        encoded_name = urllib.parse.quote(ACCOUNT_NAME)
+        encoded_name = urllib.parse.quote(bank_config.account_name)
         return HttpResponseRedirect(
-            f"https://img.vietqr.io/image/{BANK_ID}-{ACCOUNT_NO}-compact2.png"
+            f"https://img.vietqr.io/image/{bank_config.bank_code}-{bank_config.account_no}-compact2.png"
             f"?amount={amount}&addInfo={encoded_content}&accountName={encoded_name}"
         )
 
