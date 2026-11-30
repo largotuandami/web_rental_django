@@ -1,6 +1,6 @@
 from django.db import OperationalError, ProgrammingError, models
 from django.utils import timezone
-from datetime import timedelta
+from datetime import time, timedelta
 import hashlib
 
 DAILY_RENTAL_LIMIT_SECONDS = 90 * 60
@@ -221,3 +221,101 @@ class BankAccountConfig(models.Model):
     def __str__(self):
         status = "Đang dùng" if self.is_active else "Dự phòng"
         return f"{self.bank_code} - {self.account_no} ({self.account_name}) [{status}]"
+
+
+class PowerSavingConfig(models.Model):
+    night_sleep_enabled = models.BooleanField(
+        "Bật chế độ ngủ đêm",
+        default=True,
+        help_text="Tắt nguồn 4G và đưa ESP32 vào Deep Sleep trong khung giờ ngủ đêm khi xe đang khóa.",
+    )
+    sleep_start_time = models.TimeField(
+        "Giờ bắt đầu ngủ đêm",
+        default=time(23, 0),
+        help_text="Theo giờ Việt Nam (VD: 23:00).",
+    )
+    sleep_end_time = models.TimeField(
+        "Giờ thức dậy (mở cửa)",
+        default=time(6, 0),
+        help_text="Theo giờ Việt Nam (VD: 06:00 sáng hôm sau).",
+    )
+    wake_interval_minutes = models.PositiveSmallIntegerField(
+        "Chu kỳ thức kiểm tra khi ngủ đêm (phút)",
+        default=30,
+        help_text="Trong giờ ngủ đêm, ESP32 tự thức dậy hỏi server 1 lần sau mỗi X phút (khuyến nghị 30–60 phút).",
+    )
+    idle_sync_interval = models.PositiveSmallIntegerField(
+        "Chu kỳ đồng bộ khi xe đang khóa (giây)",
+        default=10,
+        help_text="Ban ngày khi chờ khách thuê (khuyến nghị 10 giây để mở khóa nhanh).",
+    )
+    rented_sync_interval = models.PositiveSmallIntegerField(
+        "Chu kỳ đồng bộ khi xe đang thuê (giây)",
+        default=15,
+        help_text="Khi khách đang chạy xe (khuyến nghị 15 giây để kiểm tra Geofence và gia hạn).",
+    )
+    force_gps_when_locked = models.BooleanField(
+        "Luôn bật GPS cả khi xe đang khóa",
+        default=False,
+        help_text="Mặc định TẮT để tiết kiệm ắc quy. Chỉ bật khi cần theo dõi xe đậu ngoài bãi.",
+    )
+    updated_at = models.DateTimeField("Cập nhật lúc", auto_now=True)
+
+    class Meta:
+        verbose_name = "Cấu hình tiết kiệm ắc quy & Lịch ngủ đêm"
+        verbose_name_plural = "Cấu hình tiết kiệm ắc quy & Lịch ngủ đêm"
+        ordering = ("-updated_at", "-id")
+
+    def compute_night_sleep_seconds(self, now=None):
+        if not self.night_sleep_enabled:
+            return 0
+        start = self.sleep_start_time
+        end = self.sleep_end_time
+        if start == end:
+            return 0
+
+        local_now = timezone.localtime(now or timezone.now())
+        now_time = local_now.time().replace(microsecond=0)
+
+        if start > end:
+            if now_time >= start:
+                wake_dt = local_now.replace(
+                    hour=end.hour, minute=end.minute, second=end.second, microsecond=0
+                ) + timedelta(days=1)
+            elif now_time < end:
+                wake_dt = local_now.replace(
+                    hour=end.hour, minute=end.minute, second=end.second, microsecond=0
+                )
+            else:
+                return 0
+        else:
+            if start <= now_time < end:
+                wake_dt = local_now.replace(
+                    hour=end.hour, minute=end.minute, second=end.second, microsecond=0
+                )
+            else:
+                return 0
+
+        seconds_until_open = int((wake_dt - local_now).total_seconds())
+        if seconds_until_open < 60:
+            return 0
+        max_sleep = max(60, min(int(self.wake_interval_minutes) * 60, 3600))
+        return min(seconds_until_open, max_sleep)
+
+    @classmethod
+    def get_active(cls):
+        try:
+            config = cls.objects.order_by("-updated_at", "-id").first()
+        except (OperationalError, ProgrammingError):
+            config = None
+        if config is None:
+            return cls()
+        return config
+
+    def __str__(self):
+        state = (
+            f"Ngủ đêm {self.sleep_start_time:%H:%M}–{self.sleep_end_time:%H:%M}"
+            if self.night_sleep_enabled
+            else "Tắt ngủ đêm"
+        )
+        return f"{state} | Sync: khóa {self.idle_sync_interval}s / thuê {self.rented_sync_interval}s"

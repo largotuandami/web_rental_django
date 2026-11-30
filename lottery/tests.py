@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import datetime, time, timedelta, timezone as dt_timezone
 
 from django.contrib.admin.sites import AdminSite
 from django.contrib.messages.storage.fallback import FallbackStorage
@@ -8,7 +8,7 @@ from django.urls import reverse
 import json
 
 from .admin import BikeAdmin
-from .models import BankAccountConfig, DAILY_RENTAL_LIMIT_SECONDS, Bike, GeofenceEvent, PaymentLog
+from .models import BankAccountConfig, DAILY_RENTAL_LIMIT_SECONDS, Bike, Geofence, GeofenceEvent, PaymentLog, PowerSavingConfig
 from .views import _available_qr_packages, _decode_vietqr_data_url, rental_duration_for_amount
 
 
@@ -275,3 +275,73 @@ class LocalTimezoneFormattingTests(TestCase):
         self.assertIn("27/11 21:15", admin_obj.gps_location(bike))
         self.assertIn("27/11 21:15", str(event))
         self.assertIn("21:15 27/11", str(payment))
+
+
+class PowerSavingAndCombinedSyncTests(TestCase):
+    def setUp(self):
+        self.bike = Bike.objects.create(bike_id="BIKE_01")
+        Geofence.objects.all().delete()
+        self.geofence = Geofence.objects.create(
+            name="Ho Test",
+            polygon=[[21.0, 105.0], [21.0, 106.0], [22.0, 106.0], [22.0, 105.0]],
+            is_active=True,
+        )
+
+    def test_night_sleep_schedule_handles_overnight_and_opening_cap(self):
+        cfg = PowerSavingConfig(
+            night_sleep_enabled=True,
+            sleep_start_time=time(23, 0),
+            sleep_end_time=time(6, 0),
+            wake_interval_minutes=30,
+        )
+        # 23:10 VN (16:10 UTC) -> trong khung ngủ đêm, giới hạn chu kỳ 30 phút = 1800s
+        at_2310 = datetime(2026, 11, 30, 16, 10, tzinfo=dt_timezone.utc)
+        self.assertEqual(cfg.compute_night_sleep_seconds(at_2310), 1800)
+
+        # 05:45 VN (22:45 UTC hôm trước) -> chỉ còn 15 phút tới giờ mở cửa 06:00 = 900s
+        at_0545 = datetime(2026, 11, 30, 22, 45, tzinfo=dt_timezone.utc)
+        self.assertEqual(cfg.compute_night_sleep_seconds(at_0545), 900)
+
+        # 10:00 VN (03:00 UTC) -> ban ngày -> 0s
+        at_1000 = datetime(2026, 11, 30, 3, 0, tzinfo=dt_timezone.utc)
+        self.assertEqual(cfg.compute_night_sleep_seconds(at_1000), 0)
+
+        # Tắt chế độ ngủ đêm -> luôn trả 0
+        cfg.night_sleep_enabled = False
+        self.assertEqual(cfg.compute_night_sleep_seconds(at_2310), 0)
+
+    def test_sync_api_accepts_combined_gps_and_returns_power_fields(self):
+        PowerSavingConfig.objects.all().delete()
+        PowerSavingConfig.objects.create(
+            night_sleep_enabled=False,
+            idle_sync_interval=10,
+            rented_sync_interval=15,
+            force_gps_when_locked=False,
+        )
+
+        # Gửi GPS ngoài vùng trong cùng request /api/sync/
+        resp = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id]),
+            {"lat": "20.500000", "lon": "105.500000"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["gps_updated"])
+        self.assertFalse(data["geofence_inside"])
+        self.assertEqual(data["sync_interval"], 10)
+        self.assertFalse(data["gps_enabled"])
+        self.assertEqual(data["sleep_seconds"], 0)
+        self.assertEqual(GeofenceEvent.objects.filter(bike=self.bike, is_inside=False).count(), 1)
+
+        # Khi xe đang thuê -> sync_interval đổi sang 15s, gps_enabled=True, sleep_seconds=0
+        self.bike.add_rental_time(600)
+        resp_rented = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id]),
+            {"lat": "21.500000", "lon": "105.500000"},
+        )
+        data_rented = resp_rented.json()
+        self.assertTrue(data_rented["is_rented"])
+        self.assertTrue(data_rented["geofence_inside"])
+        self.assertEqual(data_rented["sync_interval"], 15)
+        self.assertTrue(data_rented["gps_enabled"])
+        self.assertEqual(data_rented["sleep_seconds"], 0)

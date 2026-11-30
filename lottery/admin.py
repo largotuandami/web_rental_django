@@ -5,7 +5,7 @@ from django.db import transaction
 from django.utils import timezone
 from django.utils.html import format_html
 from django.conf import settings
-from .models import BankAccountConfig, Bike, Geofence, GeofenceEvent, PaymentLog
+from .models import BankAccountConfig, Bike, Geofence, GeofenceEvent, PaymentLog, PowerSavingConfig
 
 MQTT_BROKER = "broker.emqx.io"
 MQTT_PORT = 1883
@@ -277,3 +277,28 @@ class BankAccountConfigAdmin(admin.ModelAdmin):
     list_filter = ("is_active", "bank_code")
     fields = ("bank_code", "account_no", "account_name", "is_active", "acq_id", "updated_at")
     readonly_fields = ("acq_id", "updated_at")
+
+
+@admin.register(PowerSavingConfig)
+class PowerSavingConfigAdmin(admin.ModelAdmin):
+    list_display = (
+        "night_sleep_enabled",
+        "sleep_start_time",
+        "sleep_end_time",
+        "wake_interval_minutes",
+        "idle_sync_interval",
+        "rented_sync_interval",
+        "force_gps_when_locked",
+        "updated_at",
+    )
+    fields = (
+        "night_sleep_enabled",
+        "sleep_start_time",
+        "sleep_end_time",
+        "wake_interval_minutes",
+        "idle_sync_interval",
+        "rented_sync_interval",
+        "force_gps_when_locked",
+        "updated_at",
+    )
+    readonly_fields = ("updated_at",)

@@ -11,7 +11,7 @@ from django.http import JsonResponse, HttpResponse, HttpResponseRedirect
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.db import IntegrityError, transaction
-from .models import BankAccountConfig, Bike, Geofence, GeofenceEvent, PaymentLog
+from .models import BankAccountConfig, Bike, Geofence, GeofenceEvent, PaymentLog, PowerSavingConfig
 
 BANK_ID = "TPB"                  # Mã ngân hàng của bạn
 BANK_ACQ_ID = 970423             # Mã BIN NAPAS của TPBank
@@ -671,7 +671,7 @@ def esp32_sync_api(request, bike_id):
     if bike is None:
         return JsonResponse({"error": "Bike not found"}, status=404)
 
-    # Cập nhật điện áp ắc quy từ ESP32 gửi lên (nếu có)
+    # Cập nhật điện áp ắc quy và tọa độ GPS gộp chung trong /api/sync/ (nếu có)
     batt = request.GET.get("batt")
     batt_value = None
     if batt:
@@ -680,9 +680,27 @@ def esp32_sync_api(request, bike_id):
         except ValueError:
             pass
 
+    gps_coords = None
+    raw_lat = request.GET.get("lat")
+    raw_lon = request.GET.get("lon")
+    if raw_lat is not None and raw_lon is not None:
+        try:
+            lat_val = float(raw_lat)
+            lon_val = float(raw_lon)
+            if (
+                -90 <= lat_val <= 90
+                and -180 <= lon_val <= 180
+                and (lat_val != 0.0 or lon_val != 0.0)
+            ):
+                gps_coords = (lat_val, lon_val)
+        except ValueError:
+            pass
+
     ack_id = request.GET.get("ack", "").strip()
+    gps_updated = False
     with transaction.atomic():
         bike = Bike.objects.select_for_update().get(pk=bike.pk)
+        now = timezone.now()
         update_fields = []
         if ack_id and bike.pending_command_id == ack_id:
             bike.pending_command = ""
@@ -704,10 +722,31 @@ def esp32_sync_api(request, bike_id):
             bike.battery_volts = batt_value
             update_fields.append("battery_volts")
 
-        if update_fields:
-            bike.save(update_fields=tuple(update_fields))
+        if gps_coords is not None:
+            lat_val, lon_val = gps_coords
+            bike.latitude = lat_val
+            bike.longitude = lon_val
+            bike.last_gps_at = now
+            update_fields.extend(("latitude", "longitude", "last_gps_at", "updated_at"))
+            geofence = Geofence.objects.filter(is_active=True).first()
+            if geofence is not None and _valid_polygon(geofence.polygon):
+                is_inside = _point_in_polygon(lat_val, lon_val, geofence.polygon)
+                previous_state = bike.geofence_inside
+                GeofenceEvent.objects.filter(created_at__lt=now - timedelta(days=1)).delete()
+                bike.geofence_inside = is_inside
+                update_fields.append("geofence_inside")
+                if previous_state != is_inside or not is_inside:
+                    GeofenceEvent.objects.create(
+                        bike=bike,
+                        latitude=lat_val,
+                        longitude=lon_val,
+                        is_inside=is_inside,
+                    )
+                gps_updated = True
 
-        now = timezone.now()
+        if update_fields:
+            bike.save(update_fields=tuple(dict.fromkeys(update_fields)))
+
         cmd = bike.pending_command
         dur = bike.pending_duration
         command_id = bike.pending_command_id
@@ -721,6 +760,19 @@ def esp32_sync_api(request, bike_id):
         light_enabled = bike.light_enabled
         geofence_inside = bike.geofence_inside
 
+    power_cfg = PowerSavingConfig.get_active()
+    sync_interval = (
+        max(5, min(int(power_cfg.rented_sync_interval), 60))
+        if is_rented
+        else max(5, min(int(power_cfg.idle_sync_interval), 60))
+    )
+    gps_enabled = bool(is_rented or power_cfg.force_gps_when_locked)
+    sleep_seconds = (
+        0
+        if (is_rented or bool(cmd))
+        else power_cfg.compute_night_sleep_seconds(now)
+    )
+
     return JsonResponse({
         "command": cmd if cmd else "NONE",
         "duration": dur,
@@ -729,6 +781,10 @@ def esp32_sync_api(request, bike_id):
         "is_rented": is_rented,
         "light_enabled": light_enabled,
         "geofence_inside": geofence_inside,
+        "gps_updated": gps_updated,
+        "sync_interval": sync_interval,
+        "gps_enabled": gps_enabled,
+        "sleep_seconds": sleep_seconds,
         "server_epoch": int(now.timestamp()),
     })
 
