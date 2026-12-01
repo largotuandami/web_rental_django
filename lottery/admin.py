@@ -282,6 +282,8 @@ class BankAccountConfigAdmin(admin.ModelAdmin):
 @admin.register(PowerSavingConfig)
 class PowerSavingConfigAdmin(admin.ModelAdmin):
     list_display = (
+        "name",
+        "active_badge",
         "night_sleep_enabled",
         "sleep_start_time",
         "sleep_end_time",
@@ -291,7 +293,11 @@ class PowerSavingConfigAdmin(admin.ModelAdmin):
         "force_gps_when_locked",
         "updated_at",
     )
+    list_filter = ("is_active", "night_sleep_enabled")
+    actions = ["apply_to_all_bikes", "disable_all_sleep_configs"]
     fields = (
+        "name",
+        "is_active",
         "night_sleep_enabled",
         "sleep_start_time",
         "sleep_end_time",
@@ -302,3 +308,51 @@ class PowerSavingConfigAdmin(admin.ModelAdmin):
         "updated_at",
     )
     readonly_fields = ("updated_at",)
+
+    @admin.display(description="Trạng thái áp dụng", ordering="is_active")
+    def active_badge(self, obj):
+        if obj.is_active:
+            return format_html(
+                '<span style="color: #155724; background: #d4edda; padding: 3px 8px; '
+                'border-radius: 6px; font-weight: bold;">{}</span>',
+                "✅ ĐANG ÁP DỤNG (Tất cả xe)",
+            )
+        return format_html(
+            '<span style="color: #6c757d;">{}</span>',
+            "Dự phòng",
+        )
+
+    @admin.action(description="✅ Áp dụng lịch ngủ này cho TẤT CẢ các xe")
+    def apply_to_all_bikes(self, request, queryset):
+        selected = list(queryset)
+        if len(selected) != 1:
+            self.message_user(
+                request,
+                "Vui lòng chỉ tích chọn đúng 1 cấu hình để áp dụng cho tất cả các xe.",
+                messages.ERROR,
+            )
+            return
+        config = selected[0]
+        config.is_active = True
+        config.save()
+        bike_count = Bike.objects.count()
+        schedule_desc = (
+            f"ngủ {config.sleep_start_time:%H:%M}–{config.sleep_end_time:%H:%M}, "
+            f"thức kiểm tra mỗi {config.wake_interval_minutes} phút"
+            if config.night_sleep_enabled
+            else "tắt chế độ ngủ đêm"
+        )
+        self.message_user(
+            request,
+            f"Đã áp dụng '{config.name}' ({schedule_desc}) cho tất cả {bike_count} xe!",
+            messages.SUCCESS,
+        )
+
+    @admin.action(description="⏹ Ngưng áp dụng lịch ngủ (tất cả xe hoạt động bình thường)")
+    def disable_all_sleep_configs(self, request, queryset):
+        PowerSavingConfig.objects.filter(is_active=True).update(is_active=False)
+        self.message_user(
+            request,
+            "Đã ngưng áp dụng tất cả lịch ngủ đêm. Toàn bộ xe sẽ giữ trạng thái thức bình thường.",
+            messages.WARNING,
+        )

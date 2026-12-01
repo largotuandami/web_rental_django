@@ -1,4 +1,4 @@
-from django.db import OperationalError, ProgrammingError, models
+from django.db import OperationalError, ProgrammingError, models, transaction
 from django.utils import timezone
 from datetime import time, timedelta
 import hashlib
@@ -224,6 +224,17 @@ class BankAccountConfig(models.Model):
 
 
 class PowerSavingConfig(models.Model):
+    name = models.CharField(
+        "Tên cấu hình / kịch bản",
+        max_length=100,
+        default="Lịch mặc định",
+        help_text="VD: Ngày thường (23h–6h), Trời mưa / Nghỉ lễ, Test ngủ nhanh...",
+    )
+    is_active = models.BooleanField(
+        "Đang áp dụng cho tất cả xe",
+        default=False,
+        help_text="Tích chọn để áp dụng lịch này cho toàn bộ xe. Hệ thống chỉ áp dụng 1 cấu hình tại một thời điểm.",
+    )
     night_sleep_enabled = models.BooleanField(
         "Bật chế độ ngủ đêm",
         default=True,
@@ -264,7 +275,16 @@ class PowerSavingConfig(models.Model):
     class Meta:
         verbose_name = "Cấu hình tiết kiệm ắc quy & Lịch ngủ đêm"
         verbose_name_plural = "Cấu hình tiết kiệm ắc quy & Lịch ngủ đêm"
-        ordering = ("-updated_at", "-id")
+        ordering = ("-is_active", "-updated_at", "-id")
+
+    def save(self, *args, **kwargs):
+        self.name = (self.name or "").strip() or "Lịch mặc định"
+        with transaction.atomic():
+            super().save(*args, **kwargs)
+            if self.is_active:
+                PowerSavingConfig.objects.exclude(pk=self.pk).filter(
+                    is_active=True
+                ).update(is_active=False)
 
     def compute_night_sleep_seconds(self, now=None):
         if not self.night_sleep_enabled:
@@ -305,17 +325,22 @@ class PowerSavingConfig(models.Model):
     @classmethod
     def get_active(cls):
         try:
-            config = cls.objects.order_by("-updated_at", "-id").first()
+            config = cls.objects.filter(is_active=True).order_by("-updated_at", "-id").first()
         except (OperationalError, ProgrammingError):
             config = None
         if config is None:
-            return cls()
+            return cls(
+                name="Không áp dụng lịch ngủ",
+                is_active=False,
+                night_sleep_enabled=False,
+            )
         return config
 
     def __str__(self):
+        active_label = "Đang áp dụng" if self.is_active else "Dự phòng"
         state = (
             f"Ngủ đêm {self.sleep_start_time:%H:%M}–{self.sleep_end_time:%H:%M}"
             if self.night_sleep_enabled
             else "Tắt ngủ đêm"
         )
-        return f"{state} | Sync: khóa {self.idle_sync_interval}s / thuê {self.rented_sync_interval}s"
+        return f"{self.name} [{active_label}] | {state}"

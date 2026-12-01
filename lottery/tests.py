@@ -7,7 +7,7 @@ from django.utils import timezone
 from django.urls import reverse
 import json
 
-from .admin import BikeAdmin
+from .admin import BikeAdmin, PowerSavingConfigAdmin
 from .models import BankAccountConfig, DAILY_RENTAL_LIMIT_SECONDS, Bike, Geofence, GeofenceEvent, PaymentLog, PowerSavingConfig
 from .views import _available_qr_packages, _decode_vietqr_data_url, rental_duration_for_amount
 
@@ -313,6 +313,8 @@ class PowerSavingAndCombinedSyncTests(TestCase):
     def test_sync_api_accepts_combined_gps_and_returns_power_fields(self):
         PowerSavingConfig.objects.all().delete()
         PowerSavingConfig.objects.create(
+            name="Test không ngủ",
+            is_active=True,
             night_sleep_enabled=False,
             idle_sync_interval=10,
             rented_sync_interval=15,
@@ -345,3 +347,66 @@ class PowerSavingAndCombinedSyncTests(TestCase):
         self.assertEqual(data_rented["sync_interval"], 15)
         self.assertTrue(data_rented["gps_enabled"])
         self.assertEqual(data_rented["sleep_seconds"], 0)
+
+    def test_multiple_sleep_presets_apply_single_active_config_to_all_bikes(self):
+        PowerSavingConfig.objects.all().delete()
+        bike2 = Bike.objects.create(bike_id="BIKE_02")
+
+        preset_normal = PowerSavingConfig.objects.create(
+            name="Ngày thường",
+            is_active=True,
+            night_sleep_enabled=True,
+            sleep_start_time=time(23, 0),
+            sleep_end_time=time(6, 0),
+            wake_interval_minutes=30,
+            idle_sync_interval=10,
+        )
+        preset_rain = PowerSavingConfig.objects.create(
+            name="Trời mưa",
+            is_active=False,
+            night_sleep_enabled=True,
+            sleep_start_time=time(0, 0),
+            sleep_end_time=time(23, 59),
+            wake_interval_minutes=60,
+            idle_sync_interval=20,
+        )
+
+        # Đang áp dụng preset_normal; preset_rain là dự phòng nên không ghi đè
+        self.assertEqual(PowerSavingConfig.get_active().pk, preset_normal.pk)
+
+        # Dùng Admin action áp dụng preset_rain cho tất cả các xe
+        admin_obj = PowerSavingConfigAdmin(PowerSavingConfig, AdminSite())
+        req = RequestFactory().post("/admin/lottery/powersavingconfig/")
+        req.session = {}
+        req._messages = FallbackStorage(req)
+
+        # Chọn nhiều hơn 1 bản ghi sẽ bị từ chối, không đổi cấu hình đang chạy
+        admin_obj.apply_to_all_bikes(req, PowerSavingConfig.objects.all())
+        preset_normal.refresh_from_db()
+        preset_rain.refresh_from_db()
+        self.assertTrue(preset_normal.is_active)
+        self.assertFalse(preset_rain.is_active)
+
+        # Chọn đúng 1 bản ghi (preset_rain) -> tự tắt preset_normal và áp cho mọi xe
+        admin_obj.apply_to_all_bikes(
+            req, PowerSavingConfig.objects.filter(pk=preset_rain.pk)
+        )
+        preset_normal.refresh_from_db()
+        preset_rain.refresh_from_db()
+        self.assertFalse(preset_normal.is_active)
+        self.assertTrue(preset_rain.is_active)
+        self.assertEqual(PowerSavingConfig.get_active().pk, preset_rain.pk)
+
+        # Cả BIKE_01 lẫn BIKE_02 đều nhận đúng cấu hình mới (idle_sync_interval=20)
+        for bike in (self.bike, bike2):
+            resp = self.client.get(reverse("esp32_sync_api", args=[bike.bike_id]))
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json()["sync_interval"], 20)
+
+        # Ngưng áp dụng tất cả lịch ngủ -> tất cả xe nhận sleep_seconds=0
+        admin_obj.disable_all_sleep_configs(req, PowerSavingConfig.objects.all())
+        self.assertFalse(PowerSavingConfig.objects.filter(is_active=True).exists())
+        self.assertFalse(PowerSavingConfig.get_active().night_sleep_enabled)
+        for bike in (self.bike, bike2):
+            resp = self.client.get(reverse("esp32_sync_api", args=[bike.bike_id]))
+            self.assertEqual(resp.json()["sleep_seconds"], 0)
