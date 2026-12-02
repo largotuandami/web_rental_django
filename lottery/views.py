@@ -621,11 +621,13 @@ def payment_webhook(request):
                             bool(bike.light_enabled or auto_light) if was_rented else auto_light
                         )
                         bike.pending_command_id = command_id
+                        bike.last_qr_viewed_at = timezone.now()
                         bike.save(update_fields=(
                             "pending_command",
                             "pending_duration",
                             "pending_command_id",
                             "light_enabled",
+                            "last_qr_viewed_at",
                         ))
                         PaymentLog.objects.create(
                             bike=bike,
@@ -768,7 +770,7 @@ def esp32_sync_api(request, bike_id):
         last_qr_viewed_at = bike.last_qr_viewed_at
 
     power_cfg = PowerSavingConfig.get_active()
-    qr_boost_active = (not is_rented) and power_cfg.is_qr_boost_active(
+    qr_boost_active = power_cfg.is_qr_boost_active(
         last_qr_viewed_at, now=now
     )
     sync_interval = power_cfg.compute_sync_interval(

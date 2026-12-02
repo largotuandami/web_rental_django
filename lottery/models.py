@@ -92,7 +92,12 @@ class Bike(models.Model):
         else:
             self.rental_end_time = now + timedelta(seconds=added_seconds)
         self.daily_rental_seconds += added_seconds
-        self.save()
+        self.save(update_fields=(
+            "daily_rental_date",
+            "daily_rental_seconds",
+            "rental_end_time",
+            "updated_at",
+        ))
         return added_seconds
 
     def remaining_daily_seconds(self):
@@ -382,10 +387,13 @@ class PowerSavingConfig(models.Model):
         return 0 <= elapsed <= boost_window
 
     def compute_sync_interval(self, is_rented, last_qr_viewed_at=None, now=None):
+        boost_active = self.is_qr_boost_active(last_qr_viewed_at, now=now)
+        boost_interval = max(5, min(int(self.qr_boost_sync_interval), 30))
         if is_rented:
-            return max(5, min(int(self.rented_sync_interval), 60))
-        if self.is_qr_boost_active(last_qr_viewed_at, now=now):
-            return max(5, min(int(self.qr_boost_sync_interval), 30))
+            rented_interval = max(5, min(int(self.rented_sync_interval), 60))
+            return min(rented_interval, boost_interval) if boost_active else rented_interval
+        if boost_active:
+            return boost_interval
         return max(5, min(int(self.idle_sync_interval), 180))
 
     def should_auto_enable_light(self, now=None):

@@ -469,3 +469,39 @@ class PowerSavingAndCombinedSyncTests(TestCase):
         sync_after = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id])).json()
         self.assertEqual(sync_after["sync_interval"], 45)
         self.assertFalse(sync_after["qr_boost_active"])
+
+        # 4. Admin bấm bật đèn / mở trang quản lý xe -> tự bật nhịp nhanh 6s (kể cả khi đang thuê)
+        admin_obj = BikeAdmin(Bike, AdminSite())
+        req = RequestFactory().post("/admin/lottery/bike/")
+        req.session = {}
+        req._messages = FallbackStorage(req)
+        admin_obj.turn_lights_on(req, Bike.objects.filter(pk=self.bike.pk))
+        sync_light = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id])).json()
+        self.assertEqual(sync_light["command"], "LIGHT_ON")
+        self.assertEqual(sync_light["sync_interval"], 6)
+        self.assertTrue(sync_light["qr_boost_active"])
+
+        # Khi đang thuê mà vừa thao tác Admin -> vẫn rút xuống 6s; hết cửa sổ boost -> về 15s
+        self.bike.add_rental_time(600)
+        sync_rented_boost = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id])
+        ).json()
+        self.assertEqual(sync_rented_boost["sync_interval"], 6)
+        self.assertTrue(sync_rented_boost["qr_boost_active"])
+
+        Bike.objects.filter(pk=self.bike.pk).update(
+            last_qr_viewed_at=timezone.now() - timedelta(seconds=300)
+        )
+        sync_rented_normal = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id])
+        ).json()
+        self.assertEqual(sync_rented_normal["sync_interval"], 15)
+        self.assertFalse(sync_rented_normal["qr_boost_active"])
+
+        # Mở trang danh sách Bike trong Admin -> tự đánh thức chế độ đồng bộ nhanh
+        admin_obj._activate_admin_fast_sync()
+        sync_admin_open = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id])
+        ).json()
+        self.assertEqual(sync_admin_open["sync_interval"], 6)
+        self.assertTrue(sync_admin_open["qr_boost_active"])

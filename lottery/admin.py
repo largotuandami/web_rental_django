@@ -1,7 +1,9 @@
 import json
 import uuid
+from datetime import timedelta
 from django.contrib import admin, messages
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.html import format_html
 from django.conf import settings
@@ -94,6 +96,29 @@ class BikeAdmin(admin.ModelAdmin):
     # --- CÁC NÚT BẤM ĐÃ BỌC BẮT LỖI AN TOÀN ---
     # Trong file admin.py, sửa lại các action của BikeAdmin như sau:
 
+    def _activate_admin_fast_sync(self, bike_pk=None):
+        """Tự bật nhịp đồng bộ nhanh (qr_boost) khi Admin mở trang quản lý xe."""
+        now = timezone.now()
+        cutoff = now - timedelta(seconds=30)
+        qs = Bike.objects.filter(is_active=True)
+        if bike_pk is not None:
+            qs = qs.filter(pk=bike_pk)
+        qs.filter(
+            Q(last_qr_viewed_at__isnull=True) | Q(last_qr_viewed_at__lt=cutoff)
+        ).update(last_qr_viewed_at=now)
+
+    def changelist_view(self, request, extra_context=None):
+        if request.method == "GET":
+            self._activate_admin_fast_sync()
+        return super().changelist_view(request, extra_context=extra_context)
+
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        if request.method == "GET" and object_id and str(object_id).isdigit():
+            self._activate_admin_fast_sync(bike_pk=int(object_id))
+        return super().changeform_view(
+            request, object_id=object_id, form_url=form_url, extra_context=extra_context
+        )
+
     def _queue_admin_unlock(self, request, queryset, seconds, label):
         for bike_obj in queryset:
             with transaction.atomic():
@@ -117,11 +142,13 @@ class BikeAdmin(admin.ModelAdmin):
                 bike.light_enabled = (
                     bool(bike.light_enabled or auto_light) if was_rented else auto_light
                 )
+                bike.last_qr_viewed_at = timezone.now()
                 bike.save(update_fields=(
                     "pending_command",
                     "pending_duration",
                     "pending_command_id",
                     "light_enabled",
+                    "last_qr_viewed_at",
                 ))
             self.message_user(
                 request,
@@ -160,6 +187,7 @@ class BikeAdmin(admin.ModelAdmin):
                 bike.pending_duration = 0
                 bike.pending_command_id = uuid.uuid4().hex
                 bike.light_enabled = False
+                bike.last_qr_viewed_at = timezone.now()
                 bike.lock_immediately()
             self.message_user(request, f"Đã phát lệnh KHÓA KHẨN CẤP xe {bike.bike_id}!", messages.WARNING)
 
@@ -178,7 +206,13 @@ class BikeAdmin(admin.ModelAdmin):
                 bike.pending_command = "FIND"
                 bike.pending_duration = 0
                 bike.pending_command_id = uuid.uuid4().hex
-                bike.save(update_fields=("pending_command", "pending_duration", "pending_command_id"))
+                bike.last_qr_viewed_at = timezone.now()
+                bike.save(update_fields=(
+                    "pending_command",
+                    "pending_duration",
+                    "pending_command_id",
+                    "last_qr_viewed_at",
+                ))
             self.message_user(request, f"Đã phát lệnh còi xe {bike.bike_id}!", messages.INFO)
 
     @admin.action(description="🔇 Tắt còi tìm xe trong bãi")
@@ -194,7 +228,13 @@ class BikeAdmin(admin.ModelAdmin):
                 bike.pending_command = "SILENCE"
                 bike.pending_duration = 0
                 bike.pending_command_id = uuid.uuid4().hex
-                bike.save(update_fields=("pending_command", "pending_duration", "pending_command_id"))
+                bike.last_qr_viewed_at = timezone.now()
+                bike.save(update_fields=(
+                    "pending_command",
+                    "pending_duration",
+                    "pending_command_id",
+                    "last_qr_viewed_at",
+                ))
                 updated += 1
         if updated:
             self.message_user(request, f"Đã xếp lệnh tắt còi cho {updated} xe.", messages.INFO)
@@ -212,8 +252,9 @@ class BikeAdmin(admin.ModelAdmin):
             with transaction.atomic():
                 bike = Bike.objects.select_for_update().get(pk=bike_obj.pk)
                 bike.light_enabled = True
+                bike.last_qr_viewed_at = timezone.now()
                 if bike.pending_command in ("UNLOCK", "LOCK"):
-                    bike.save(update_fields=("light_enabled",))
+                    bike.save(update_fields=("light_enabled", "last_qr_viewed_at"))
                 else:
                     bike.pending_command = "LIGHT_ON"
                     bike.pending_duration = 0
@@ -223,6 +264,7 @@ class BikeAdmin(admin.ModelAdmin):
                         "pending_command",
                         "pending_duration",
                         "pending_command_id",
+                        "last_qr_viewed_at",
                     ))
                 updated += 1
         self.message_user(request, f"Đã xếp lệnh bật đèn cho {updated} xe.", messages.SUCCESS)
@@ -234,8 +276,9 @@ class BikeAdmin(admin.ModelAdmin):
             with transaction.atomic():
                 bike = Bike.objects.select_for_update().get(pk=bike_obj.pk)
                 bike.light_enabled = False
+                bike.last_qr_viewed_at = timezone.now()
                 if bike.pending_command in ("UNLOCK", "LOCK"):
-                    bike.save(update_fields=("light_enabled",))
+                    bike.save(update_fields=("light_enabled", "last_qr_viewed_at"))
                 else:
                     bike.pending_command = "LIGHT_OFF"
                     bike.pending_duration = 0
@@ -245,6 +288,7 @@ class BikeAdmin(admin.ModelAdmin):
                         "pending_command",
                         "pending_duration",
                         "pending_command_id",
+                        "last_qr_viewed_at",
                     ))
                 updated += 1
         self.message_user(request, f"Đã xếp lệnh tắt đèn cho {updated} xe.", messages.INFO)
