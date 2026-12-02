@@ -46,6 +46,9 @@ class DailyRentalLimitTests(TestCase):
 class PaymentOutboxTests(TestCase):
     def setUp(self):
         self.bike = Bike.objects.create(bike_id="BIKE_01")
+        PowerSavingConfig.objects.filter(is_active=True).update(
+            auto_light_night_only=False
+        )
 
     def post_payment(self, external_id="bank-transfer-123"):
         return self.client.post(
@@ -410,3 +413,59 @@ class PowerSavingAndCombinedSyncTests(TestCase):
         for bike in (self.bike, bike2):
             resp = self.client.get(reverse("esp32_sync_api", args=[bike.bike_id]))
             self.assertEqual(resp.json()["sleep_seconds"], 0)
+
+    def test_adaptive_qr_polling_continuous_night_sleep_and_auto_light_policy(self):
+        PowerSavingConfig.objects.all().delete()
+        cfg = PowerSavingConfig.objects.create(
+            name="Tối ưu VBAT",
+            is_active=True,
+            night_sleep_enabled=True,
+            sleep_start_time=time(23, 0),
+            sleep_end_time=time(6, 0),
+            wake_interval_minutes=0,  # Ngủ liền tới giờ mở cửa
+            idle_sync_interval=45,
+            rented_sync_interval=15,
+            qr_boost_enabled=True,
+            qr_boost_sync_interval=6,
+            qr_boost_duration_seconds=240,
+            parked_gps_interval_minutes=0,
+            auto_light_night_only=True,
+            auto_light_start_time=time(17, 30),
+            auto_light_end_time=time(6, 0),
+        )
+
+        # 1. Ngủ liền mạch từ 23:00 VN (16:00 UTC) đến 06:00 VN hôm sau = 7 giờ = 25200s
+        at_2300 = datetime(2026, 12, 1, 16, 0, tzinfo=dt_timezone.utc)
+        sleep_sec, wake_epoch = cfg.compute_night_sleep_window(at_2300)
+        self.assertEqual(sleep_sec, 7 * 3600)
+        self.assertEqual(wake_epoch, int(at_2300.timestamp()) + 7 * 3600)
+
+        # 2. Tự bật đèn: 10:00 VN (03:00 UTC) -> False; 18:00 VN (11:00 UTC) -> True; 05:30 VN -> True
+        at_1000 = datetime(2026, 12, 2, 3, 0, tzinfo=dt_timezone.utc)
+        at_1800 = datetime(2026, 12, 2, 11, 0, tzinfo=dt_timezone.utc)
+        at_0530 = datetime(2026, 12, 1, 22, 30, tzinfo=dt_timezone.utc)
+        self.assertFalse(cfg.should_auto_enable_light(at_1000))
+        self.assertTrue(cfg.should_auto_enable_light(at_1800))
+        self.assertTrue(cfg.should_auto_enable_light(at_0530))
+
+        # 3. Adaptive Polling theo hành vi khách mở trang QR
+        # Lúc chưa ai mở QR -> idle_sync_interval = 45s, qr_boost_active = False
+        sync_idle = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id])).json()
+        self.assertEqual(sync_idle["sync_interval"], 45)
+        self.assertFalse(sync_idle["qr_boost_active"])
+        self.assertEqual(sync_idle["parked_gps_interval"], 0)
+
+        # Khách mở trang quét mã QR -> tự chuyển sang chế độ phản hồi nhanh 6s
+        rent_resp = self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+        self.assertEqual(rent_resp.status_code, 200)
+        sync_boost = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id])).json()
+        self.assertEqual(sync_boost["sync_interval"], 6)
+        self.assertTrue(sync_boost["qr_boost_active"])
+
+        # Quá 240 giây sau khi mở QR -> tự giãn lại về 45s
+        Bike.objects.filter(pk=self.bike.pk).update(
+            last_qr_viewed_at=timezone.now() - timedelta(seconds=300)
+        )
+        sync_after = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id])).json()
+        self.assertEqual(sync_after["sync_interval"], 45)
+        self.assertFalse(sync_after["qr_boost_active"])

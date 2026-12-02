@@ -109,6 +109,9 @@ def rent_bike_view(request, bike_id):
     if not bike.is_active:
         return HttpResponse("<h2 style='text-align:center;margin-top:50px;'>Xe đang tạm ngưng bảo trì. Vui lòng chọn xe bên cạnh!</h2>")
 
+    # Ghi nhận khách vừa mở trang QR để tạm rút chu kỳ sync ESP32 xuống nhanh (Adaptive Polling).
+    Bike.objects.filter(pk=bike.pk).update(last_qr_viewed_at=timezone.now())
+
     clean_bike_id = bike.bike_id.replace("_", "")
     try:
         requested_amount = max(0, int(request.GET.get("amount", 20000)))
@@ -131,7 +134,6 @@ def rent_bike_view(request, bike_id):
     qr_download_url = f"/api/qr/{bike.bike_id}/?amount={amount}&v={qr_ver}&download=1"
 
     # Lấy số giây hiện tại lúc khách vừa mở trang web (để so sánh khi có tiền mới vào)
-    from django.utils import timezone
     initial_rem_sec = 0
     if bike.is_rented:
         initial_rem_sec = max(0, int((bike.rental_end_time - timezone.now()).total_seconds()))
@@ -594,6 +596,7 @@ def payment_webhook(request):
                                 "duplicate": True,
                                 "remaining_seconds": remaining,
                             })
+                        was_rented = bike.is_rented
                         added_sec = bike.add_rental_time(duration_sec)
                         if added_sec <= 0:
                             PaymentLog.objects.create(
@@ -613,7 +616,10 @@ def payment_webhook(request):
                         else:
                             bike.pending_duration = added_sec
                         bike.pending_command = "UNLOCK"
-                        bike.light_enabled = True
+                        auto_light = PowerSavingConfig.get_active().should_auto_enable_light()
+                        bike.light_enabled = (
+                            bool(bike.light_enabled or auto_light) if was_rented else auto_light
+                        )
                         bike.pending_command_id = command_id
                         bike.save(update_fields=(
                             "pending_command",
@@ -759,19 +765,22 @@ def esp32_sync_api(request, bike_id):
         is_rented = remaining_seconds > 0
         light_enabled = bike.light_enabled
         geofence_inside = bike.geofence_inside
+        last_qr_viewed_at = bike.last_qr_viewed_at
 
     power_cfg = PowerSavingConfig.get_active()
-    sync_interval = (
-        max(5, min(int(power_cfg.rented_sync_interval), 60))
-        if is_rented
-        else max(5, min(int(power_cfg.idle_sync_interval), 60))
+    qr_boost_active = (not is_rented) and power_cfg.is_qr_boost_active(
+        last_qr_viewed_at, now=now
+    )
+    sync_interval = power_cfg.compute_sync_interval(
+        is_rented=is_rented,
+        last_qr_viewed_at=last_qr_viewed_at,
+        now=now,
     )
     gps_enabled = bool(is_rented or power_cfg.force_gps_when_locked)
-    sleep_seconds = (
-        0
-        if (is_rented or bool(cmd))
-        else power_cfg.compute_night_sleep_seconds(now)
-    )
+    if is_rented or bool(cmd):
+        sleep_seconds, sleep_until_epoch = 0, 0
+    else:
+        sleep_seconds, sleep_until_epoch = power_cfg.compute_night_sleep_window(now)
 
     return JsonResponse({
         "command": cmd if cmd else "NONE",
@@ -783,8 +792,11 @@ def esp32_sync_api(request, bike_id):
         "geofence_inside": geofence_inside,
         "gps_updated": gps_updated,
         "sync_interval": sync_interval,
+        "qr_boost_active": qr_boost_active,
         "gps_enabled": gps_enabled,
+        "parked_gps_interval": int(power_cfg.parked_gps_interval_minutes or 0),
         "sleep_seconds": sleep_seconds,
+        "sleep_until_epoch": sleep_until_epoch,
         "server_epoch": int(now.timestamp()),
     })
 

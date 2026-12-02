@@ -53,6 +53,11 @@ class Bike(models.Model):
     longitude = models.DecimalField("Kinh độ GPS", max_digits=9, decimal_places=6, null=True, blank=True)
     geofence_inside = models.BooleanField("Trong vùng địa lý", default=True)
     last_gps_at = models.DateTimeField("Lần GPS cuối", null=True, blank=True)
+    last_qr_viewed_at = models.DateTimeField(
+        "Lần cuối khách mở trang QR",
+        null=True,
+        blank=True,
+    )
 
     @property
     def is_rented(self):
@@ -252,23 +257,58 @@ class PowerSavingConfig(models.Model):
     )
     wake_interval_minutes = models.PositiveSmallIntegerField(
         "Chu kỳ thức kiểm tra khi ngủ đêm (phút)",
-        default=30,
-        help_text="Trong giờ ngủ đêm, ESP32 tự thức dậy hỏi server 1 lần sau mỗi X phút (khuyến nghị 30–60 phút).",
+        default=120,
+        help_text="0 = ngủ liền mạch tới sát giờ mở cửa (tiết kiệm tối đa). Hoặc nhập 1–480 phút (khuyến nghị 120–180 phút để giảm số lần bật 4G trong đêm).",
     )
     idle_sync_interval = models.PositiveSmallIntegerField(
         "Chu kỳ đồng bộ khi xe đang khóa (giây)",
-        default=10,
-        help_text="Ban ngày khi chờ khách thuê (khuyến nghị 10 giây để mở khóa nhanh).",
+        default=30,
+        help_text="Ban ngày khi vắng khách (5–180 giây; khuyến nghị 30–60 giây để modem kịp vào DTR sleep, kết hợp bật Tăng tốc khi mở QR bên dưới).",
     )
     rented_sync_interval = models.PositiveSmallIntegerField(
         "Chu kỳ đồng bộ khi xe đang thuê (giây)",
         default=15,
-        help_text="Khi khách đang chạy xe (khuyến nghị 15 giây để kiểm tra Geofence và gia hạn).",
+        help_text="Khi khách đang chạy xe (5–60 giây; khuyến nghị 15 giây để kiểm tra Geofence và gia hạn).",
+    )
+    qr_boost_enabled = models.BooleanField(
+        "Tăng tốc đồng bộ khi khách mở trang QR",
+        default=True,
+        help_text="Ngay khi có khách mở trang quét QR, tự rút chu kỳ đồng bộ xuống nhanh để mở xe tức thì; hết thời gian chờ tự giãn về chu kỳ chờ.",
+    )
+    qr_boost_sync_interval = models.PositiveSmallIntegerField(
+        "Chu kỳ đồng bộ nhanh khi có khách quét QR (giây)",
+        default=6,
+        help_text="Khuyến nghị 5–8 giây (chỉ áp dụng tạm thời vài phút sau khi khách mở trang QR).",
+    )
+    qr_boost_duration_seconds = models.PositiveSmallIntegerField(
+        "Thời gian giữ nhịp nhanh sau khi mở QR (giây)",
+        default=240,
+        help_text="Khuyến nghị 180–300 giây (3–5 phút) đủ thời gian khách chuyển khoản.",
     )
     force_gps_when_locked = models.BooleanField(
         "Luôn bật GPS cả khi xe đang khóa",
         default=False,
-        help_text="Mặc định TẮT để tiết kiệm ắc quy. Chỉ bật khi cần theo dõi xe đậu ngoài bãi.",
+        help_text="Mặc định TẮT để tiết kiệm ắc quy. Chỉ bật khi cần theo dõi xe đậu ngoài bãi liên tục.",
+    )
+    parked_gps_interval_minutes = models.PositiveSmallIntegerField(
+        "Chu kỳ bật GPS kiểm tra xe đậu ban ngày (phút)",
+        default=0,
+        help_text="0 = TẮT kiểm tra GPS định kỳ khi xe đang khóa (tiết kiệm ắc quy tối đa). Nhập >0 (VD: 120) để bật GPS tối đa 2 phút sau mỗi X phút.",
+    )
+    auto_light_night_only = models.BooleanField(
+        "Chỉ tự bật đèn xe vào buổi tối",
+        default=True,
+        help_text="Ban ngày khi mở khóa chỉ bật khóa nguồn xe (Relay 1), tắt đèn (Relay 2) để tiết kiệm ắc quy. Admin vẫn có thể bật/tắt đèn thủ công.",
+    )
+    auto_light_start_time = models.TimeField(
+        "Giờ bắt đầu tự bật đèn (tối)",
+        default=time(17, 30),
+        help_text="Theo giờ Việt Nam (VD: 17:30).",
+    )
+    auto_light_end_time = models.TimeField(
+        "Giờ tắt tự bật đèn (sáng)",
+        default=time(6, 0),
+        help_text="Theo giờ Việt Nam (VD: 06:00).",
     )
     updated_at = models.DateTimeField("Cập nhật lúc", auto_now=True)
 
@@ -286,13 +326,14 @@ class PowerSavingConfig(models.Model):
                     is_active=True
                 ).update(is_active=False)
 
-    def compute_night_sleep_seconds(self, now=None):
+    def compute_night_sleep_window(self, now=None):
+        """Trả về (sleep_seconds, wake_epoch) cho lịch ngủ đêm hiện tại."""
         if not self.night_sleep_enabled:
-            return 0
+            return 0, 0
         start = self.sleep_start_time
         end = self.sleep_end_time
         if start == end:
-            return 0
+            return 0, 0
 
         local_now = timezone.localtime(now or timezone.now())
         now_time = local_now.time().replace(microsecond=0)
@@ -307,20 +348,57 @@ class PowerSavingConfig(models.Model):
                     hour=end.hour, minute=end.minute, second=end.second, microsecond=0
                 )
             else:
-                return 0
+                return 0, 0
         else:
             if start <= now_time < end:
                 wake_dt = local_now.replace(
                     hour=end.hour, minute=end.minute, second=end.second, microsecond=0
                 )
             else:
-                return 0
+                return 0, 0
 
         seconds_until_open = int((wake_dt - local_now).total_seconds())
         if seconds_until_open < 60:
-            return 0
-        max_sleep = max(60, min(int(self.wake_interval_minutes) * 60, 3600))
-        return min(seconds_until_open, max_sleep)
+            return 0, 0
+
+        wake_epoch = int(wake_dt.timestamp())
+        interval_min = int(self.wake_interval_minutes or 0)
+        if interval_min <= 0:
+            # Ngủ liền mạch tới sát giờ mở cửa (tối đa 12 giờ/chặng).
+            max_sleep = 43200
+        else:
+            max_sleep = max(60, min(interval_min * 60, 43200))
+        return min(seconds_until_open, max_sleep), wake_epoch
+
+    def compute_night_sleep_seconds(self, now=None):
+        return self.compute_night_sleep_window(now)[0]
+
+    def is_qr_boost_active(self, last_qr_viewed_at=None, now=None):
+        if not self.qr_boost_enabled or last_qr_viewed_at is None:
+            return False
+        current = now or timezone.now()
+        elapsed = (current - last_qr_viewed_at).total_seconds()
+        boost_window = max(30, min(int(self.qr_boost_duration_seconds or 0), 900))
+        return 0 <= elapsed <= boost_window
+
+    def compute_sync_interval(self, is_rented, last_qr_viewed_at=None, now=None):
+        if is_rented:
+            return max(5, min(int(self.rented_sync_interval), 60))
+        if self.is_qr_boost_active(last_qr_viewed_at, now=now):
+            return max(5, min(int(self.qr_boost_sync_interval), 30))
+        return max(5, min(int(self.idle_sync_interval), 180))
+
+    def should_auto_enable_light(self, now=None):
+        if not self.auto_light_night_only:
+            return True
+        start = self.auto_light_start_time
+        end = self.auto_light_end_time
+        if start == end:
+            return True
+        now_time = timezone.localtime(now or timezone.now()).time().replace(microsecond=0)
+        if start > end:
+            return now_time >= start or now_time < end
+        return start <= now_time < end
 
     @classmethod
     def get_active(cls):

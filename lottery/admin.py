@@ -98,6 +98,7 @@ class BikeAdmin(admin.ModelAdmin):
         for bike_obj in queryset:
             with transaction.atomic():
                 bike = Bike.objects.select_for_update().get(pk=bike_obj.pk)
+                was_rented = bike.is_rented
                 added_seconds = bike.add_rental_time(seconds)
                 if added_seconds <= 0:
                     self.message_user(
@@ -112,7 +113,10 @@ class BikeAdmin(admin.ModelAdmin):
                     bike.pending_duration = added_seconds
                 bike.pending_command = "UNLOCK"
                 bike.pending_command_id = uuid.uuid4().hex
-                bike.light_enabled = True
+                auto_light = PowerSavingConfig.get_active().should_auto_enable_light()
+                bike.light_enabled = (
+                    bool(bike.light_enabled or auto_light) if was_rented else auto_light
+                )
                 bike.save(update_fields=(
                     "pending_command",
                     "pending_duration",
@@ -289,23 +293,55 @@ class PowerSavingConfigAdmin(admin.ModelAdmin):
         "sleep_end_time",
         "wake_interval_minutes",
         "idle_sync_interval",
-        "rented_sync_interval",
-        "force_gps_when_locked",
+        "qr_boost_enabled",
+        "parked_gps_interval_minutes",
+        "auto_light_night_only",
         "updated_at",
     )
-    list_filter = ("is_active", "night_sleep_enabled")
+    list_filter = ("is_active", "night_sleep_enabled", "qr_boost_enabled", "auto_light_night_only")
     actions = ["apply_to_all_bikes", "disable_all_sleep_configs"]
-    fields = (
-        "name",
-        "is_active",
-        "night_sleep_enabled",
-        "sleep_start_time",
-        "sleep_end_time",
-        "wake_interval_minutes",
-        "idle_sync_interval",
-        "rented_sync_interval",
-        "force_gps_when_locked",
-        "updated_at",
+    fieldsets = (
+        (
+            "Thông tin & Trạng thái áp dụng",
+            {
+                "fields": ("name", "is_active", "updated_at"),
+            },
+        ),
+        (
+            "1. Lịch ngủ đêm (Deep Sleep + CFUN=0)",
+            {
+                "fields": (
+                    "night_sleep_enabled",
+                    "sleep_start_time",
+                    "sleep_end_time",
+                    "wake_interval_minutes",
+                ),
+            },
+        ),
+        (
+            "2. Chu kỳ đồng bộ ban ngày (Adaptive Polling theo QR)",
+            {
+                "fields": (
+                    "idle_sync_interval",
+                    "rented_sync_interval",
+                    "qr_boost_enabled",
+                    "qr_boost_sync_interval",
+                    "qr_boost_duration_seconds",
+                ),
+            },
+        ),
+        (
+            "3. GPS & Đèn xe tiết kiệm ắc quy",
+            {
+                "fields": (
+                    "force_gps_when_locked",
+                    "parked_gps_interval_minutes",
+                    "auto_light_night_only",
+                    "auto_light_start_time",
+                    "auto_light_end_time",
+                ),
+            },
+        ),
     )
     readonly_fields = ("updated_at",)
 
@@ -336,9 +372,13 @@ class PowerSavingConfigAdmin(admin.ModelAdmin):
         config.is_active = True
         config.save()
         bike_count = Bike.objects.count()
+        wake_text = (
+            "ngủ liền tới giờ mở cửa"
+            if int(config.wake_interval_minutes or 0) == 0
+            else f"thức kiểm tra mỗi {config.wake_interval_minutes} phút"
+        )
         schedule_desc = (
-            f"ngủ {config.sleep_start_time:%H:%M}–{config.sleep_end_time:%H:%M}, "
-            f"thức kiểm tra mỗi {config.wake_interval_minutes} phút"
+            f"ngủ {config.sleep_start_time:%H:%M}–{config.sleep_end_time:%H:%M}, {wake_text}"
             if config.night_sleep_enabled
             else "tắt chế độ ngủ đêm"
         )
