@@ -53,6 +53,7 @@ class Bike(models.Model):
     longitude = models.DecimalField("Kinh độ GPS", max_digits=9, decimal_places=6, null=True, blank=True)
     geofence_inside = models.BooleanField("Trong vùng địa lý", default=True)
     last_gps_at = models.DateTimeField("Lần GPS cuối", null=True, blank=True)
+    last_seen_at = models.DateTimeField("Lần ESP32 kết nối cuối", null=True, blank=True)
     last_qr_viewed_at = models.DateTimeField(
         "Lần cuối khách mở trang QR",
         null=True,

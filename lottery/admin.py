@@ -35,10 +35,12 @@ def send_mqtt_command(bike_id, command, duration=0):
 @admin.register(Bike)
 class BikeAdmin(admin.ModelAdmin):
     list_display = (
-        'bike_id', 'name', 'status_badge', 'remaining_minutes_display',
+        'bike_id', 'name', 'status_badge', 'connection_status',
+        'remaining_minutes_display',
         'daily_pin_remaining_display',
         'light_status', 'gps_location', 'is_active',
     )
+    readonly_fields = ('last_seen_at', 'last_gps_at', 'last_qr_viewed_at', 'updated_at')
     actions = [
         'unlock_5_mins', 'unlock_30_mins', 'lock_bikes_now',
         'reset_daily_rental_time',
@@ -62,6 +64,60 @@ class BikeAdmin(admin.ModelAdmin):
             "Đang khóa (Rảnh)",
         )
     status_badge.short_description = "Trạng thái"
+
+    @staticmethod
+    def _format_elapsed_vi(seconds):
+        seconds = max(0, int(seconds))
+        if seconds < 60:
+            return f"{seconds} giây trước"
+        minutes = seconds // 60
+        if minutes < 60:
+            return f"{minutes} phút trước"
+        hours = minutes // 60
+        if hours < 24:
+            return f"{hours} giờ trước"
+        days = hours // 24
+        return f"{days} ngày trước"
+
+    def connection_status(self, obj, now=None, power_cfg=None):
+        if not obj.last_seen_at:
+            return format_html(
+                '<span style="color: #6c757d; font-weight: bold;">{}</span>',
+                "⚪ Chưa kết nối",
+            )
+        current = now or timezone.now()
+        cfg = power_cfg or getattr(self, "_cached_power_cfg", None) or PowerSavingConfig.get_active()
+        elapsed = max(0, int((current - obj.last_seen_at).total_seconds()))
+        local_seen = timezone.localtime(obj.last_seen_at)
+        base_interval = max(
+            int(cfg.idle_sync_interval or 30),
+            int(cfg.rented_sync_interval or 15),
+            30,
+        )
+        online_threshold = max(90, base_interval * 2 + 30)
+
+        if elapsed <= online_threshold:
+            return format_html(
+                '<span style="color: #28a745; font-weight: bold;" title="Đồng bộ lúc {}">🟢 Online ({})</span>',
+                local_seen.strftime("%H:%M:%S %d/%m"),
+                self._format_elapsed_vi(elapsed),
+            )
+
+        sleep_sec, _ = cfg.compute_night_sleep_window(current)
+        if sleep_sec > 0 and not obj.is_rented:
+            return format_html(
+                '<span style="color: #0d6efd; font-weight: bold;" title="Lần đồng bộ cuối: {}">🌙 Đang ngủ đêm ({})</span>',
+                local_seen.strftime("%H:%M:%S %d/%m"),
+                local_seen.strftime("%H:%M %d/%m"),
+            )
+
+        return format_html(
+            '<span style="color: #dc3545; font-weight: bold;" title="Lần đồng bộ cuối: {}">🔴 Mất kết nối ({})</span>',
+            local_seen.strftime("%H:%M:%S %d/%m"),
+            self._format_elapsed_vi(elapsed),
+        )
+    connection_status.short_description = "Kết nối 4G"
+    connection_status.admin_order_field = "last_seen_at"
 
     def remaining_minutes_display(self, obj):
         if obj.is_rented:
@@ -108,9 +164,13 @@ class BikeAdmin(admin.ModelAdmin):
         ).update(last_qr_viewed_at=now)
 
     def changelist_view(self, request, extra_context=None):
+        self._cached_power_cfg = PowerSavingConfig.get_active()
         if request.method == "GET":
             self._activate_admin_fast_sync()
-        return super().changelist_view(request, extra_context=extra_context)
+        try:
+            return super().changelist_view(request, extra_context=extra_context)
+        finally:
+            self._cached_power_cfg = None
 
     def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
         if request.method == "GET" and object_id and str(object_id).isdigit():

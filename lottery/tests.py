@@ -505,3 +505,43 @@ class PowerSavingAndCombinedSyncTests(TestCase):
         ).json()
         self.assertEqual(sync_admin_open["sync_interval"], 6)
         self.assertTrue(sync_admin_open["qr_boost_active"])
+
+    def test_bike_last_seen_and_admin_connection_status_badges(self):
+        PowerSavingConfig.objects.all().delete()
+        cfg = PowerSavingConfig.objects.create(
+            name="Test kết nối",
+            is_active=True,
+            night_sleep_enabled=True,
+            sleep_start_time=time(23, 0),
+            sleep_end_time=time(6, 0),
+            wake_interval_minutes=0,
+            idle_sync_interval=45,
+            rented_sync_interval=15,
+        )
+        admin_obj = BikeAdmin(Bike, AdminSite())
+
+        # Chưa từng sync -> Chưa kết nối
+        self.assertIn("Chưa kết nối", admin_obj.connection_status(self.bike, power_cfg=cfg))
+
+        # Gọi /api/sync/ -> cập nhật last_seen_at và báo Online
+        resp = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id]))
+        self.assertEqual(resp.status_code, 200)
+        self.bike.refresh_from_db()
+        self.assertIsNotNone(self.bike.last_seen_at)
+        self.assertIn("Online", admin_obj.connection_status(self.bike, power_cfg=cfg))
+
+        # Ban đêm (23:30 VN = 16:30 UTC) quá ngưỡng online khi xe khóa -> Đang ngủ đêm
+        at_2330 = datetime(2026, 12, 2, 16, 30, tzinfo=dt_timezone.utc)
+        self.bike.last_seen_at = at_2330 - timedelta(minutes=25)
+        self.assertIn(
+            "Đang ngủ đêm",
+            admin_obj.connection_status(self.bike, now=at_2330, power_cfg=cfg),
+        )
+
+        # Ban ngày (10:00 VN = 03:00 UTC) quá ngưỡng online -> Mất kết nối
+        at_1000 = datetime(2026, 12, 2, 3, 0, tzinfo=dt_timezone.utc)
+        self.bike.last_seen_at = at_1000 - timedelta(minutes=10)
+        self.assertIn(
+            "Mất kết nối",
+            admin_obj.connection_status(self.bike, now=at_1000, power_cfg=cfg),
+        )

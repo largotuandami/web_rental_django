@@ -709,7 +709,8 @@ def esp32_sync_api(request, bike_id):
     with transaction.atomic():
         bike = Bike.objects.select_for_update().get(pk=bike.pk)
         now = timezone.now()
-        update_fields = []
+        bike.last_seen_at = now
+        update_fields = ["last_seen_at"]
         if ack_id and bike.pending_command_id == ack_id:
             bike.pending_command = ""
             bike.pending_duration = 0
