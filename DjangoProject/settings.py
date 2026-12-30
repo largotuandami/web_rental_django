@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 import os
+import secrets
 import sys
 from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
@@ -46,10 +47,17 @@ def _is_weak_production_secret_key(key):
     return any(token in lower for token in weak_tokens)
 
 
+_is_test = 'test' in sys.argv
+_is_collectstatic = 'collectstatic' in sys.argv
 SECRET_KEY = os.environ.get('SECRET_KEY', '').strip()
-if not SECRET_KEY or (not DEBUG and 'test' not in sys.argv and _is_weak_production_secret_key(SECRET_KEY)):
-    if DEBUG or 'test' in sys.argv:
-        SECRET_KEY = SECRET_KEY or 'django-insecure-local-dev-and-test-only-change-in-production'
+if not SECRET_KEY or (
+    not DEBUG
+    and not _is_test
+    and not _is_collectstatic
+    and _is_weak_production_secret_key(SECRET_KEY)
+):
+    if DEBUG or _is_test or _is_collectstatic:
+        SECRET_KEY = SECRET_KEY or secrets.token_urlsafe(48)
     else:
         raise ImproperlyConfigured(
             'A strong random SECRET_KEY (>= 50 chars, >= 5 unique chars, non-placeholder) '
