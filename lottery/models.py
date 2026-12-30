@@ -59,6 +59,11 @@ class Bike(models.Model):
         null=True,
         blank=True,
     )
+    last_qr_ping_at = models.DateTimeField(
+        "Lần cuối nháy đèn thông báo QR",
+        null=True,
+        blank=True,
+    )
 
     @property
     def is_rented(self):
@@ -388,13 +393,10 @@ class PowerSavingConfig(models.Model):
         return 0 <= elapsed <= boost_window
 
     def compute_sync_interval(self, is_rented, last_qr_viewed_at=None, now=None):
-        boost_active = self.is_qr_boost_active(last_qr_viewed_at, now=now)
-        boost_interval = max(5, min(int(self.qr_boost_sync_interval), 30))
         if is_rented:
-            rented_interval = max(5, min(int(self.rented_sync_interval), 60))
-            return min(rented_interval, boost_interval) if boost_active else rented_interval
-        if boost_active:
-            return boost_interval
+            return max(5, min(int(self.rented_sync_interval), 60))
+        if self.is_qr_boost_active(last_qr_viewed_at, now=now):
+            return max(5, min(int(self.qr_boost_sync_interval), 30))
         return max(5, min(int(self.idle_sync_interval), 180))
 
     def should_auto_enable_light(self, now=None):
@@ -431,3 +433,141 @@ class PowerSavingConfig(models.Model):
             else "Tắt ngủ đêm"
         )
         return f"{self.name} [{active_label}] | {state}"
+
+
+class Dryer(models.Model):
+    dryer_id = models.CharField("Mã máy (VD: DRYER_01)", max_length=20, unique=True)
+    name = models.CharField(
+        "Tên hiển thị",
+        max_length=80,
+        default="Máy sấy Toshiba TD-80SEV #01",
+    )
+    model_name = models.CharField(
+        "Model máy sấy",
+        max_length=80,
+        default="Toshiba TD-80SEV (7kg · Thông hơi)",
+    )
+    location_note = models.CharField(
+        "Vị trí đặt máy",
+        max_length=120,
+        blank=True,
+        default="",
+    )
+    is_active = models.BooleanField("Cho phép hoạt động", default=True)
+    power_end_time = models.DateTimeField("Thời điểm tự ngắt điện", null=True, blank=True)
+    power_buffer_minutes = models.PositiveSmallIntegerField(
+        "Phút đệm mở điện",
+        default=3,
+        help_text="Cộng thêm khi bắt đầu lượt sấy mới để khách kịp cho đồ, xoay núm chọn chế độ và bấm Start.",
+    )
+    pending_command = models.CharField("Lệnh chờ", max_length=20, blank=True, default="")
+    pending_duration = models.IntegerField("Thời gian chờ (Giây)", default=0)
+    pending_command_id = models.CharField("ID lệnh chờ", max_length=64, blank=True, default="")
+    last_seen_at = models.DateTimeField("Lần thiết bị kết nối cuối", null=True, blank=True)
+    last_qr_viewed_at = models.DateTimeField("Lần cuối khách mở trang QR", null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Máy sấy quần áo"
+        verbose_name_plural = "Máy sấy quần áo"
+        ordering = ("dryer_id",)
+
+    @property
+    def is_powered(self):
+        return bool(self.power_end_time and self.power_end_time > timezone.now())
+
+    @property
+    def remaining_seconds(self):
+        if self.power_end_time:
+            diff = (self.power_end_time - timezone.now()).total_seconds()
+            if diff > 0:
+                return max(1, int(diff))
+        return 0
+
+    @property
+    def remaining_minutes(self):
+        rem_sec = self.remaining_seconds
+        if rem_sec > 0:
+            return max(1, rem_sec // 60)
+        return 0
+
+    def add_power_time(self, seconds, include_buffer=False):
+        """Cộng thời gian cấp điện cho máy sấy (cộng phút đệm nếu máy đang tắt)."""
+        now = timezone.now()
+        was_powered = bool(self.power_end_time and self.power_end_time > now)
+        base_seconds = max(0, int(seconds))
+        if base_seconds <= 0:
+            return 0
+        buffer_seconds = (
+            max(0, int(self.power_buffer_minutes or 0)) * 60
+            if (include_buffer and not was_powered)
+            else 0
+        )
+        added_seconds = base_seconds + buffer_seconds
+        if was_powered:
+            self.power_end_time += timedelta(seconds=added_seconds)
+        else:
+            self.power_end_time = now + timedelta(seconds=added_seconds)
+        self.save(update_fields=("power_end_time", "updated_at"))
+        return added_seconds
+
+    def power_off_immediately(self):
+        """Ngắt điện máy sấy ngay lập tức."""
+        self.power_end_time = timezone.now()
+        self.save(update_fields=("power_end_time", "updated_at"))
+
+    def __str__(self):
+        status = f"Đang bật điện ({self.remaining_minutes}p)" if self.is_powered else "Đang tắt (Sẵn sàng)"
+        return f"{self.dryer_id} - {status}"
+
+
+class DryerPackage(models.Model):
+    name = models.CharField("Tên gói sấy", max_length=60)
+    duration_minutes = models.PositiveSmallIntegerField("Thời gian sấy (Phút)")
+    price = models.PositiveIntegerField(
+        "Giá tiền (VNĐ)",
+        help_text="Mỗi gói đang mở bán nên có mức giá riêng để hệ thống tự khớp chính xác khi nhận chuyển khoản.",
+    )
+    description = models.CharField("Gợi ý chế độ / quần áo", max_length=140, blank=True, default="")
+    sort_order = models.PositiveSmallIntegerField("Thứ tự hiển thị", default=0)
+    is_active = models.BooleanField("Đang mở bán", default=True)
+
+    class Meta:
+        verbose_name = "Gói sấy quần áo"
+        verbose_name_plural = "Gói sấy quần áo"
+        ordering = ("sort_order", "duration_minutes", "id")
+
+    def __str__(self):
+        return f"{self.name} ({self.duration_minutes} phút - {self.price:,}đ)"
+
+
+class DryerPaymentLog(models.Model):
+    dryer = models.ForeignKey(Dryer, on_delete=models.CASCADE, related_name="payments")
+    package = models.ForeignKey(
+        DryerPackage,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="payments",
+    )
+    amount = models.IntegerField("Số tiền (VNĐ)")
+    duration_sec = models.IntegerField("Thời gian cấp điện (Giây)")
+    content = models.CharField("Nội dung CK", max_length=255)
+    external_id = models.CharField(
+        "Mã giao dịch ngân hàng",
+        max_length=191,
+        null=True,
+        blank=True,
+        unique=True,
+        db_index=True,
+    )
+    created_at = models.DateTimeField("Thời gian", auto_now_add=True, db_index=True)
+
+    class Meta:
+        verbose_name = "Lịch sử thanh toán máy sấy"
+        verbose_name_plural = "Lịch sử thanh toán máy sấy"
+        ordering = ("-created_at",)
+
+    def __str__(self):
+        local_created = timezone.localtime(self.created_at)
+        return f"{self.dryer.dryer_id} - {self.amount:,}đ ({local_created.strftime('%H:%M %d/%m')})"

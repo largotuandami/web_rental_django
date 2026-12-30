@@ -2,13 +2,24 @@ from datetime import datetime, time, timedelta, timezone as dt_timezone
 
 from django.contrib.admin.sites import AdminSite
 from django.contrib.messages.storage.fallback import FallbackStorage
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, TestCase, override_settings
 from django.utils import timezone
 from django.urls import reverse
 import json
 
-from .admin import BikeAdmin, PowerSavingConfigAdmin
-from .models import BankAccountConfig, DAILY_RENTAL_LIMIT_SECONDS, Bike, Geofence, GeofenceEvent, PaymentLog, PowerSavingConfig
+from .admin import BikeAdmin, DryerAdmin, PowerSavingConfigAdmin
+from .models import (
+    BankAccountConfig,
+    DAILY_RENTAL_LIMIT_SECONDS,
+    Bike,
+    Dryer,
+    DryerPackage,
+    DryerPaymentLog,
+    Geofence,
+    GeofenceEvent,
+    PaymentLog,
+    PowerSavingConfig,
+)
 from .views import _available_qr_packages, _decode_vietqr_data_url, rental_duration_for_amount
 
 
@@ -43,6 +54,7 @@ class DailyRentalLimitTests(TestCase):
         self.assertEqual(rental_duration_for_amount(6500), 0)
 
 
+@override_settings(SEPAY_API_KEY="test-sepay-secret-key")
 class PaymentOutboxTests(TestCase):
     def setUp(self):
         self.bike = Bike.objects.create(bike_id="BIKE_01")
@@ -50,16 +62,126 @@ class PaymentOutboxTests(TestCase):
             auto_light_night_only=False
         )
 
-    def post_payment(self, external_id="bank-transfer-123"):
+    def post_payment(
+        self,
+        external_id="bank-transfer-123",
+        auth_header="Apikey test-sepay-secret-key",
+        extra_payload=None,
+        omit_keys=(),
+    ):
+        payload = {
+            "id": external_id,
+            "transferAmount": 20000,
+            "content": "THUEXE BIKE01",
+            "transferType": "in",
+            "accountNumber": BankAccountConfig.get_active().account_no,
+        }
+        if extra_payload:
+            payload.update(extra_payload)
+        for key in omit_keys:
+            payload.pop(key, None)
+        headers = {}
+        if auth_header is not None:
+            headers["HTTP_AUTHORIZATION"] = auth_header
         return self.client.post(
             reverse("payment_webhook"),
-            data=json.dumps({
-                "id": external_id,
-                "transferAmount": 20000,
-                "content": "THUEXE BIKE01",
-            }),
+            data=json.dumps(payload),
             content_type="application/json",
+            **headers,
         )
+
+    def test_webhook_rejects_missing_or_invalid_api_key(self):
+        for bad_header in (None, "", "Apikey wrong-key", "Bearer test-sepay-secret-key"):
+            resp = self.post_payment(
+                external_id=f"unauth-{bad_header}",
+                auth_header=bad_header,
+            )
+            self.assertEqual(resp.status_code, 401)
+
+        self.assertEqual(PaymentLog.objects.count(), 0)
+        self.bike.refresh_from_db()
+        self.assertFalse(self.bike.is_rented)
+        self.assertEqual(self.bike.pending_command, "")
+
+    def test_webhook_fails_closed_when_api_key_not_configured(self):
+        for bad_cfg in ("", "changeme", "short123", "replace-with-your-sepay-webhook-api-key"):
+            with override_settings(SEPAY_API_KEY=bad_cfg):
+                resp = self.post_payment(
+                    external_id=f"unconfigured-{bad_cfg}",
+                    auth_header=f"Apikey {bad_cfg}" if bad_cfg else "Apikey anything",
+                )
+                self.assertEqual(resp.status_code, 503)
+        self.assertEqual(PaymentLog.objects.count(), 0)
+        self.bike.refresh_from_db()
+        self.assertFalse(self.bike.is_rented)
+
+    def test_webhook_ignores_outgoing_transfer_account_mismatch_and_non_dict_json(self):
+        BankAccountConfig.objects.create(
+            bank_code="TPB",
+            account_no="37312101986",
+            account_name="DO NGOC TUAN",
+            is_active=True,
+        )
+        out_resp = self.post_payment(
+            external_id="outgoing-1",
+            extra_payload={"transferType": "out"},
+        )
+        self.assertEqual(out_resp.status_code, 200)
+        self.assertEqual(PaymentLog.objects.count(), 0)
+
+        missing_type_resp = self.post_payment(
+            external_id="missing-type-1",
+            omit_keys=("transferType",),
+        )
+        self.assertEqual(missing_type_resp.status_code, 200)
+        self.assertEqual(PaymentLog.objects.count(), 0)
+
+        missing_acct_resp = self.post_payment(
+            external_id="missing-acct-1",
+            omit_keys=("accountNumber",),
+        )
+        self.assertEqual(missing_acct_resp.status_code, 200)
+        self.assertEqual(PaymentLog.objects.count(), 0)
+
+        empty_acct_resp = self.post_payment(
+            external_id="empty-acct-1",
+            extra_payload={"accountNumber": ""},
+        )
+        self.assertEqual(empty_acct_resp.status_code, 200)
+        self.assertEqual(PaymentLog.objects.count(), 0)
+
+        mismatch_resp = self.post_payment(
+            external_id="wrong-acct-1",
+            extra_payload={"accountNumber": "99999999999"},
+        )
+        self.assertEqual(mismatch_resp.status_code, 200)
+        self.assertEqual(PaymentLog.objects.count(), 0)
+
+        non_dict = self.client.post(
+            reverse("payment_webhook"),
+            data=json.dumps(["not", "an", "object"]),
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Apikey test-sepay-secret-key",
+        )
+        self.assertEqual(non_dict.status_code, 400)
+        self.bike.refresh_from_db()
+        self.assertFalse(self.bike.is_rented)
+
+    def test_production_secret_key_validator_rejects_weak_and_placeholder_keys(self):
+        from DjangoProject.settings import _is_weak_production_secret_key
+
+        for weak in (
+            "",
+            "changeme",
+            "short-random-key",
+            "a" * 64,
+            "django-insecure-" + "xY9z" * 15,
+            "replace-with-" + "aB3cD4eF5g" * 5,
+        ):
+            self.assertTrue(_is_weak_production_secret_key(weak), msg=weak)
+
+        strong_key = "k9P2mX7qR4vL8nT1wZ6cB3fH5jD0sG2yU8eA4iO7pM1rN6tV9xW3"
+        self.assertFalse(_is_weak_production_secret_key(strong_key))
 
     def test_duplicate_webhook_does_not_add_time_twice(self):
         first = self.post_payment()
@@ -470,7 +592,7 @@ class PowerSavingAndCombinedSyncTests(TestCase):
         self.assertEqual(sync_after["sync_interval"], 45)
         self.assertFalse(sync_after["qr_boost_active"])
 
-        # 4. Admin bấm bật đèn / mở trang quản lý xe -> tự bật nhịp nhanh 6s (kể cả khi đang thuê)
+        # 4. Admin bấm bật đèn / mở trang quản lý xe khi xe đang khóa -> tự bật nhịp nhanh 6s
         admin_obj = BikeAdmin(Bike, AdminSite())
         req = RequestFactory().post("/admin/lottery/bike/")
         req.session = {}
@@ -481,30 +603,25 @@ class PowerSavingAndCombinedSyncTests(TestCase):
         self.assertEqual(sync_light["sync_interval"], 6)
         self.assertTrue(sync_light["qr_boost_active"])
 
-        # Khi đang thuê mà vừa thao tác Admin -> vẫn rút xuống 6s; hết cửa sổ boost -> về 15s
-        self.bike.add_rental_time(600)
-        sync_rented_boost = self.client.get(
-            reverse("esp32_sync_api", args=[self.bike.bike_id])
-        ).json()
-        self.assertEqual(sync_rented_boost["sync_interval"], 6)
-        self.assertTrue(sync_rented_boost["qr_boost_active"])
-
+        # Mở trang danh sách Bike trong Admin khi xe đang khóa -> tự đánh thức chế độ đồng bộ nhanh
         Bike.objects.filter(pk=self.bike.pk).update(
             last_qr_viewed_at=timezone.now() - timedelta(seconds=300)
         )
-        sync_rented_normal = self.client.get(
-            reverse("esp32_sync_api", args=[self.bike.bike_id])
-        ).json()
-        self.assertEqual(sync_rented_normal["sync_interval"], 15)
-        self.assertFalse(sync_rented_normal["qr_boost_active"])
-
-        # Mở trang danh sách Bike trong Admin -> tự đánh thức chế độ đồng bộ nhanh
         admin_obj._activate_admin_fast_sync()
         sync_admin_open = self.client.get(
             reverse("esp32_sync_api", args=[self.bike.bike_id])
         ).json()
         self.assertEqual(sync_admin_open["sync_interval"], 6)
         self.assertTrue(sync_admin_open["qr_boost_active"])
+
+        # Ngay khi xe chuyển sang trạng thái đang thuê (is_rented=True) -> QR Boost tự tắt ngay về 15s
+        self.bike.add_rental_time(600)
+        sync_rented = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id])
+        ).json()
+        self.assertTrue(sync_rented["is_rented"])
+        self.assertEqual(sync_rented["sync_interval"], 15)
+        self.assertFalse(sync_rented["qr_boost_active"])
 
     def test_bike_last_seen_and_admin_connection_status_badges(self):
         PowerSavingConfig.objects.all().delete()
@@ -545,3 +662,339 @@ class PowerSavingAndCombinedSyncTests(TestCase):
             "Mất kết nối",
             admin_obj.connection_status(self.bike, now=at_1000, power_cfg=cfg),
         )
+
+
+@override_settings(SEPAY_API_KEY="test-sepay-secret-key")
+class QrPingLightBlinkTests(TestCase):
+    def setUp(self):
+        self.bike = Bike.objects.create(bike_id="BIKE_01")
+        Geofence.objects.all().delete()
+        Geofence.objects.create(
+            name="Ho Test",
+            polygon=[[21.0, 105.0], [21.0, 106.0], [22.0, 106.0], [22.0, 105.0]],
+            is_active=True,
+        )
+
+    def test_rent_page_queues_qr_ping_with_cooldown_and_ack(self):
+        resp = self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+        self.assertEqual(resp.status_code, 200)
+
+        sync1 = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id])).json()
+        self.assertEqual(sync1["command"], "QR_PING")
+        self.assertEqual(sync1["blink_count"], 3)
+        cmd_id_1 = sync1["command_id"]
+        self.assertTrue(cmd_id_1)
+
+        # Reload trong lúc đang cooldown 60s -> không sinh command_id mới
+        self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+        self.bike.refresh_from_db()
+        self.assertEqual(self.bike.pending_command_id, cmd_id_1)
+
+        # ESP32 gửi ACK -> xóa QR_PING
+        ack = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id]),
+            {"ack": cmd_id_1},
+        ).json()
+        self.assertEqual(ack["command"], "NONE")
+        self.assertEqual(ack["blink_count"], 0)
+
+        # Reload ngay sau ACK (vẫn trong cooldown 60s) -> không xếp lại QR_PING
+        self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+        sync_cooldown = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id])).json()
+        self.assertEqual(sync_cooldown["command"], "NONE")
+
+        # Sau khi hết cooldown 60s -> xếp QR_PING mới
+        Bike.objects.filter(pk=self.bike.pk).update(
+            last_qr_ping_at=timezone.now() - timedelta(seconds=65)
+        )
+        self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+        sync2 = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id])).json()
+        self.assertEqual(sync2["command"], "QR_PING")
+        self.assertNotEqual(sync2["command_id"], cmd_id_1)
+
+    def test_qr_ping_does_not_overwrite_unlock_or_lock_and_skips_rented_or_head(self):
+        # HEAD request không kích hoạt QR_PING
+        self.client.head(reverse("rent_bike", args=[self.bike.bike_id]))
+        self.bike.refresh_from_db()
+        self.assertEqual(self.bike.pending_command, "")
+
+        # Không ghi đè UNLOCK hay LOCK đang chờ
+        for critical_cmd in ("UNLOCK", "LOCK"):
+            Bike.objects.filter(pk=self.bike.pk).update(
+                pending_command=critical_cmd,
+                pending_command_id=f"cmd-{critical_cmd}",
+                last_qr_ping_at=None,
+            )
+            self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+            self.bike.refresh_from_db()
+            self.assertEqual(self.bike.pending_command, critical_cmd)
+            self.assertEqual(self.bike.pending_command_id, f"cmd-{critical_cmd}")
+
+        # Không xếp QR_PING khi xe đang có khách thuê
+        Bike.objects.filter(pk=self.bike.pk).update(
+            pending_command="",
+            pending_command_id="",
+            last_qr_ping_at=None,
+        )
+        self.bike.refresh_from_db()
+        self.bike.add_rental_time(600)
+        self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+        self.bike.refresh_from_db()
+        self.assertEqual(self.bike.pending_command, "")
+
+    def test_qr_ping_expires_on_ttl_or_geofence_and_unlock_overrides_it(self):
+        # Quá hạn TTL (>120s) -> sync tự dọn QR_PING cũ
+        self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+        Bike.objects.filter(pk=self.bike.pk).update(
+            last_qr_ping_at=timezone.now() - timedelta(seconds=180)
+        )
+        expired_sync = self.client.get(reverse("esp32_sync_api", args=[self.bike.bike_id])).json()
+        self.assertEqual(expired_sync["command"], "NONE")
+
+        # GPS mới ngoài vùng an toàn -> tự hủy QR_PING
+        self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+        outside_sync = self.client.get(
+            reverse("esp32_sync_api", args=[self.bike.bike_id]),
+            {"lat": "20.500000", "lon": "105.500000"},
+        ).json()
+        self.assertFalse(outside_sync["geofence_inside"])
+        self.assertEqual(outside_sync["command"], "NONE")
+
+        # Quay lại trong vùng -> QR_PING được xếp, rồi thanh toán UNLOCK ghi đè sạch QR_PING
+        Bike.objects.filter(pk=self.bike.pk).update(
+            geofence_inside=True,
+            last_qr_ping_at=None,
+        )
+        self.client.get(reverse("rent_bike", args=[self.bike.bike_id]))
+        self.bike.refresh_from_db()
+        self.assertEqual(self.bike.pending_command, "QR_PING")
+
+        pay_resp = self.client.post(
+            reverse("payment_webhook"),
+            data=json.dumps({
+                "id": "pay-over-qr-ping",
+                "transferAmount": 20000,
+                "content": "THUEXE BIKE01",
+                "transferType": "in",
+                "accountNumber": BankAccountConfig.get_active().account_no,
+            }),
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Apikey test-sepay-secret-key",
+        )
+        self.assertEqual(pay_resp.status_code, 200)
+        self.bike.refresh_from_db()
+        self.assertEqual(self.bike.pending_command, "UNLOCK")
+
+
+@override_settings(SEPAY_API_KEY="test-sepay-secret-key")
+class DryerServiceTests(TestCase):
+    def setUp(self):
+        self.dryer, _ = Dryer.objects.get_or_create(
+            dryer_id="DRYER_01",
+            defaults={
+                "name": "Máy sấy Toshiba TD-80SEV #01",
+                "model_name": "Toshiba TD-80SEV (7kg · Thông hơi)",
+                "power_buffer_minutes": 3,
+                "is_active": True,
+            },
+        )
+        self.dryer.power_end_time = None
+        self.dryer.pending_command = ""
+        self.dryer.pending_duration = 0
+        self.dryer.pending_command_id = ""
+        self.dryer.last_qr_viewed_at = None
+        self.dryer.last_seen_at = None
+        self.dryer.is_active = True
+        self.dryer.power_buffer_minutes = 3
+        self.dryer.save()
+
+        self.pkg_30 = DryerPackage.objects.filter(price=15000, is_active=True).first()
+        self.pkg_60 = DryerPackage.objects.filter(price=25000, is_active=True).first()
+
+    def post_dryer_payment(
+        self,
+        amount=15000,
+        content="SAYDO DRYER01",
+        external_id="dryer-tx-1",
+        auth_header="Apikey test-sepay-secret-key",
+        extra_payload=None,
+    ):
+        payload = {
+            "id": external_id,
+            "transferAmount": amount,
+            "content": content,
+            "transferType": "in",
+            "accountNumber": BankAccountConfig.get_active().account_no,
+        }
+        if extra_payload:
+            payload.update(extra_payload)
+        headers = {}
+        if auth_header is not None:
+            headers["HTTP_AUTHORIZATION"] = auth_header
+        return self.client.post(
+            reverse("payment_webhook"),
+            data=json.dumps(payload),
+            content_type="application/json",
+            **headers,
+        )
+
+    def test_seeded_dryer_and_packages_render_page_and_switch_packages(self):
+        self.assertIsNotNone(self.pkg_30)
+        self.assertIsNotNone(self.pkg_60)
+
+        resp = self.client.get(reverse("rent_dryer", args=[self.dryer.dryer_id]))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode("utf-8")
+        self.assertIn("Toshiba TD-80SEV", html)
+        self.assertIn("SAYDO DRYER01", html)
+        self.assertIn("15.000đ", html)
+        self.assertIn("25.000đ", html)
+        self.assertIn("35.000đ", html)
+
+        # Chọn gói 60 phút theo ?pkg=...
+        resp_60 = self.client.get(
+            reverse("rent_dryer", args=[self.dryer.dryer_id]),
+            {"pkg": self.pkg_60.pk},
+        )
+        self.assertEqual(resp_60.status_code, 200)
+        self.assertIn("amount=25000", resp_60.content.decode("utf-8"))
+
+        # Máy không tồn tại -> 404
+        self.assertEqual(
+            self.client.get(reverse("rent_dryer", args=["DRYER_999"])).status_code,
+            404,
+        )
+
+        # Máy bảo trì -> thông báo bảo trì
+        self.dryer.is_active = False
+        self.dryer.save(update_fields=("is_active",))
+        maint_resp = self.client.get(reverse("rent_dryer", args=[self.dryer.dryer_id]))
+        self.assertEqual(maint_resp.status_code, 200)
+        self.assertIn("bảo trì", maint_resp.content.decode("utf-8"))
+
+    def test_dryer_payment_webhook_buffer_topup_idempotency_and_security(self):
+        # 1. Sai API key -> 401
+        unauth = self.post_dryer_payment(auth_header="Apikey wrong-key")
+        self.assertEqual(unauth.status_code, 401)
+        self.assertEqual(DryerPaymentLog.objects.count(), 0)
+
+        # 2. Sai số tiền không khớp gói nào -> bỏ qua
+        wrong_amt = self.post_dryer_payment(amount=12345, external_id="dryer-wrong-amt")
+        self.assertEqual(wrong_amt.status_code, 200)
+        self.assertEqual(DryerPaymentLog.objects.count(), 0)
+
+        # 3. Giao dịch ra (out) -> bỏ qua
+        outgoing = self.post_dryer_payment(
+            external_id="dryer-out",
+            extra_payload={"transferType": "out"},
+        )
+        self.assertEqual(outgoing.status_code, 200)
+        self.assertEqual(DryerPaymentLog.objects.count(), 0)
+
+        # 4. Thanh toán hợp lệ 15.000đ (gói 30p + 3p đệm = 33p = 1980s)
+        ok = self.post_dryer_payment(amount=15000, external_id="dryer-ok-1")
+        self.assertEqual(ok.status_code, 200)
+        data = ok.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["dryer"], "DRYER_01")
+        self.assertEqual(data["added_sec"], 33 * 60)
+        self.assertTrue(data["command_id"])
+        self.assertEqual(DryerPaymentLog.objects.count(), 1)
+
+        self.dryer.refresh_from_db()
+        self.assertTrue(self.dryer.is_powered)
+        self.assertEqual(self.dryer.pending_command, "POWER_ON")
+        self.assertEqual(self.dryer.pending_duration, 33 * 60)
+
+        # 5. Webhook trùng external_id -> idempotent, không cộng thêm giây
+        dup = self.post_dryer_payment(amount=15000, external_id="dryer-ok-1")
+        self.assertEqual(dup.status_code, 200)
+        self.assertTrue(dup.json()["duplicate"])
+        self.assertEqual(dup.json()["added_sec"], 0)
+        self.assertEqual(DryerPaymentLog.objects.count(), 1)
+
+        # 6. Khách mua thêm gói 60p (25.000đ) khi máy đang bật -> cộng đúng 60p (không lặp phút đệm)
+        topup = self.post_dryer_payment(amount=25000, external_id="dryer-ok-2")
+        self.assertEqual(topup.status_code, 200)
+        self.assertEqual(topup.json()["added_sec"], 60 * 60)
+        self.dryer.refresh_from_db()
+        self.assertEqual(self.dryer.pending_duration, (33 + 60) * 60)
+        self.assertEqual(DryerPaymentLog.objects.count(), 2)
+
+    def test_dryer_sync_ack_adaptive_polling_and_status_api(self):
+        # Khi rảnh chưa mở QR -> sync_interval = 20s
+        idle_sync = self.client.get(reverse("dryer_sync_api", args=[self.dryer.dryer_id])).json()
+        self.assertEqual(idle_sync["command"], "NONE")
+        self.assertFalse(idle_sync["is_powered"])
+        self.assertEqual(idle_sync["sync_interval"], 20)
+        self.assertFalse(idle_sync["qr_boost_active"])
+
+        # Khách mở trang QR -> chuyển nhanh 5s
+        self.client.get(reverse("rent_dryer", args=[self.dryer.dryer_id]))
+        boost_sync = self.client.get(reverse("dryer_sync_api", args=[self.dryer.dryer_id])).json()
+        self.assertEqual(boost_sync["sync_interval"], 5)
+        self.assertTrue(boost_sync["qr_boost_active"])
+
+        # Thanh toán -> lệnh POWER_ON chờ ACK
+        self.post_dryer_payment(amount=15000, external_id="dryer-sync-1")
+        sync1 = self.client.get(reverse("dryer_sync_api", args=[self.dryer.dryer_id])).json()
+        self.assertEqual(sync1["command"], "POWER_ON")
+        self.assertTrue(sync1["is_powered"])
+        self.assertEqual(sync1["sync_interval"], 10)
+        cmd_id = sync1["command_id"]
+
+        # Status API báo chưa esp32_confirmed trước khi ACK
+        st_before = self.client.get(reverse("dryer_status_api", args=[self.dryer.dryer_id])).json()
+        self.assertTrue(st_before["is_powered"])
+        self.assertFalse(st_before["esp32_confirmed"])
+
+        # Stale ACK không xóa lệnh
+        stale = self.client.get(
+            reverse("dryer_sync_api", args=[self.dryer.dryer_id]),
+            {"ack": "wrong-ack-id"},
+        ).json()
+        self.assertEqual(stale["command"], "POWER_ON")
+
+        # Đúng ACK -> xóa lệnh và status báo esp32_confirmed=True
+        ack = self.client.get(
+            reverse("dryer_sync_api", args=[self.dryer.dryer_id]),
+            {"ack": cmd_id},
+        ).json()
+        self.assertEqual(ack["command"], "NONE")
+        st_after = self.client.get(reverse("dryer_status_api", args=[self.dryer.dryer_id])).json()
+        self.assertTrue(st_after["esp32_confirmed"])
+
+    def test_dryer_admin_actions_and_qr_image_clamping(self):
+        from unittest.mock import patch
+
+        admin_obj = DryerAdmin(Dryer, AdminSite())
+        req = RequestFactory().post("/admin/lottery/dryer/")
+        req.session = self.client.session
+        req._messages = FallbackStorage(req)
+        qs = Dryer.objects.filter(pk=self.dryer.pk)
+
+        admin_obj.power_on_test_5_mins(req, qs)
+        self.dryer.refresh_from_db()
+        self.assertEqual(self.dryer.pending_command, "POWER_ON")
+        self.assertEqual(self.dryer.pending_duration, 5 * 60)
+        self.assertTrue(self.dryer.is_powered)
+
+        admin_obj.power_off_now(req, qs)
+        self.dryer.refresh_from_db()
+        self.assertEqual(self.dryer.pending_command, "POWER_OFF")
+        self.assertFalse(self.dryer.is_powered)
+
+        # Kiểm tra endpoint ảnh QR tự động kẹp về gói hợp lệ nếu truyền amount lạ
+        fake_png = b"\x89PNG\r\n\x1a\n"
+        with patch("lottery.views._fetch_vietqr_png_with_info", return_value=(fake_png, "image/png")) as mocked:
+            qr_resp = self.client.get(
+                reverse("dryer_qr_image_api", args=[self.dryer.dryer_id]),
+                {"amount": "999", "download": "1"},
+            )
+            self.assertEqual(qr_resp.status_code, 200)
+            self.assertEqual(qr_resp["Content-Type"], "image/png")
+            self.assertIn("attachment", qr_resp["Content-Disposition"])
+            self.assertIn("VietQR_DRYER01_15000.png", qr_resp["Content-Disposition"])
+            call_args = mocked.call_args[0]
+            self.assertEqual(call_args[4], "SAYDO DRYER01")
+            self.assertEqual(call_args[5], 15000)

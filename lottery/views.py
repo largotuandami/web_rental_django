@@ -1,5 +1,6 @@
 import base64
 from functools import lru_cache
+import hmac
 import json
 import re
 import urllib.parse
@@ -7,21 +8,57 @@ import urllib.request
 import uuid
 import hashlib
 from datetime import timedelta
+from django.conf import settings
 from django.http import JsonResponse, HttpResponse, HttpResponseRedirect
+from django.shortcuts import render
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.db import IntegrityError, transaction
-from .models import BankAccountConfig, Bike, Geofence, GeofenceEvent, PaymentLog, PowerSavingConfig
+from .models import (
+    BankAccountConfig,
+    Bike,
+    Dryer,
+    DryerPackage,
+    DryerPaymentLog,
+    Geofence,
+    GeofenceEvent,
+    PaymentLog,
+    PowerSavingConfig,
+    VIETQR_BANK_BINS,
+)
 
 BANK_ID = "TPB"                  # Mã ngân hàng của bạn
 BANK_ACQ_ID = 970423             # Mã BIN NAPAS của TPBank
 ACCOUNT_NO = "37312101986"       # Số tài khoản của bạn
 ACCOUNT_NAME = "DO NGOC TUAN"   # Tên chủ tài khoản
-SEPAY_API_KEY = "Tuan.m12345*"
 
 MINUTE_PRICE = 2000
 
 QR_PACKAGES = ((10, 20000), (20, 40000), (30, 60000))
+QR_PING_COOLDOWN_SECONDS = 60
+QR_PING_TTL_SECONDS = 120
+QR_PING_BLINK_COUNT = 3
+
+
+def _verify_sepay_webhook_auth(request):
+    """Xác thực header Authorization: Apikey <SEPAY_API_KEY> từ SePay (fail-closed)."""
+    expected_key = (getattr(settings, "SEPAY_API_KEY", "") or "").strip()
+    lower_key = expected_key.lower()
+    if (
+        len(expected_key) < 16
+        or len(set(expected_key)) < 5
+        or lower_key.startswith("replace-with-")
+        or lower_key in ("changeme", "change-me", "your-api-key", "secret")
+    ):
+        return False, 503, "Payment webhook API key is not configured"
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "apikey":
+        return False, 401, "Unauthorized"
+    provided_key = parts[1].strip()
+    if not provided_key or not hmac.compare_digest(provided_key, expected_key):
+        return False, 401, "Unauthorized"
+    return True, 200, ""
 
 
 def rental_duration_for_amount(amount):
@@ -64,6 +101,26 @@ def _preferred_bike(bikes):
 def _get_bike(bike_id):
     matches = _matching_bikes(bike_id)
     return _preferred_bike(matches) if matches else None
+
+
+def _matching_dryers(dryer_id):
+    requested_key = _bike_code_key(dryer_id)
+    return [
+        dryer
+        for dryer in Dryer.objects.all().order_by("id")
+        if _bike_code_key(dryer.dryer_id) == requested_key
+    ]
+
+
+def _get_dryer(dryer_id):
+    matches = _matching_dryers(dryer_id)
+    if not matches:
+        return None
+    default_name = Dryer._meta.get_field("name").default
+    return sorted(
+        matches,
+        key=lambda dryer: (dryer.name == default_name, -dryer.id),
+    )[0]
 
 
 def _point_in_polygon(latitude, longitude, polygon):
@@ -109,8 +166,37 @@ def rent_bike_view(request, bike_id):
     if not bike.is_active:
         return HttpResponse("<h2 style='text-align:center;margin-top:50px;'>Xe đang tạm ngưng bảo trì. Vui lòng chọn xe bên cạnh!</h2>")
 
-    # Ghi nhận khách vừa mở trang QR để tạm rút chu kỳ sync ESP32 xuống nhanh (Adaptive Polling).
-    Bike.objects.filter(pk=bike.pk).update(last_qr_viewed_at=timezone.now())
+    # Ghi nhận khách vừa mở trang QR để tạm rút chu kỳ sync ESP32 xuống nhanh (Adaptive Polling),
+    # đồng thời xếp lệnh nháy đèn 3 nhịp (QR_PING) có cooldown nếu xe đang rảnh và không có lệnh khác chờ.
+    now = timezone.now()
+    with transaction.atomic():
+        bike = Bike.objects.select_for_update().get(pk=bike.pk)
+        bike.last_qr_viewed_at = now
+        update_fields = ["last_qr_viewed_at"]
+        is_currently_rented = bool(bike.rental_end_time and bike.rental_end_time > now)
+        cooldown_passed = (
+            bike.last_qr_ping_at is None
+            or (now - bike.last_qr_ping_at).total_seconds() >= QR_PING_COOLDOWN_SECONDS
+        )
+        if (
+            request.method == "GET"
+            and bike.is_active
+            and not is_currently_rented
+            and bike.geofence_inside
+            and (not bike.pending_command or bike.pending_command == "QR_PING")
+            and cooldown_passed
+        ):
+            bike.pending_command = "QR_PING"
+            bike.pending_duration = 0
+            bike.pending_command_id = uuid.uuid4().hex
+            bike.last_qr_ping_at = now
+            update_fields.extend((
+                "pending_command",
+                "pending_duration",
+                "pending_command_id",
+                "last_qr_ping_at",
+            ))
+        bike.save(update_fields=tuple(update_fields))
 
     clean_bike_id = bike.bike_id.replace("_", "")
     try:
@@ -528,8 +614,31 @@ def payment_webhook(request):
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
 
+    auth_ok, auth_status, auth_error = _verify_sepay_webhook_auth(request)
+    if not auth_ok:
+        return JsonResponse({"success": False, "error": auth_error}, status=auth_status)
+
     try:
         data = json.loads(request.body.decode("utf-8"))
+        if not isinstance(data, dict):
+            return JsonResponse(
+                {"success": False, "error": "Invalid JSON payload"},
+                status=400,
+            )
+
+        transfer_type = str(data.get("transferType") or "").strip().lower()
+        if transfer_type != "in":
+            return JsonResponse({"success": True, "message": "Ignored: non-incoming transfer"})
+
+        active_account_no = (BankAccountConfig.get_active().account_no or "").strip()
+        account_number = str(
+            data.get("accountNumber") or data.get("account") or ""
+        ).strip()
+        if not active_account_no or not account_number or account_number != active_account_no:
+            return JsonResponse(
+                {"success": True, "message": "Ignored: missing or mismatched account"}
+            )
+
         content = str(data.get("content") or data.get("description") or "").upper()
         amount = int(data.get("transferAmount") or data.get("amount") or 0)
         external_id = next(
@@ -621,7 +730,7 @@ def payment_webhook(request):
                             bool(bike.light_enabled or auto_light) if was_rented else auto_light
                         )
                         bike.pending_command_id = command_id
-                        bike.last_qr_viewed_at = timezone.now()
+                        bike.last_qr_viewed_at = None
                         bike.save(update_fields=(
                             "pending_command",
                             "pending_duration",
@@ -665,6 +774,94 @@ def payment_webhook(request):
                     "added_sec": added_sec,
                     "command_id": command_id,
                 })
+
+        dryer_match = re.search(
+            r"SAY(?:DO)?\s*((?:DRYER|MAY|MS)[\s_-]*\d+)",
+            content,
+        )
+        if dryer_match:
+            dryer = _get_dryer(dryer_match.group(1))
+            if dryer is None or not dryer.is_active:
+                return JsonResponse(
+                    {"success": True, "message": "Ignored: dryer not found or inactive"}
+                )
+
+            package = (
+                DryerPackage.objects.filter(is_active=True, price=amount)
+                .order_by("sort_order", "duration_minutes", "id")
+                .first()
+            )
+            if package is None:
+                return JsonResponse(
+                    {"success": True, "message": "Ignored: no matching dryer package"}
+                )
+
+            try:
+                with transaction.atomic():
+                    dryer = Dryer.objects.select_for_update().get(pk=dryer.pk)
+                    existing = (
+                        DryerPaymentLog.objects.filter(external_id=external_id)
+                        .select_related("dryer")
+                        .first()
+                    )
+                    if existing:
+                        return JsonResponse({
+                            "success": True,
+                            "dryer": existing.dryer.dryer_id,
+                            "added_sec": 0,
+                            "duplicate": True,
+                            "remaining_seconds": existing.dryer.remaining_seconds,
+                        })
+
+                    added_sec = dryer.add_power_time(
+                        package.duration_minutes * 60,
+                        include_buffer=True,
+                    )
+                    command_id = uuid.uuid4().hex
+                    if dryer.pending_command == "POWER_ON":
+                        dryer.pending_duration += added_sec
+                    else:
+                        dryer.pending_duration = added_sec
+                    dryer.pending_command = "POWER_ON"
+                    dryer.pending_command_id = command_id
+                    dryer.last_qr_viewed_at = None
+                    dryer.save(update_fields=(
+                        "pending_command",
+                        "pending_duration",
+                        "pending_command_id",
+                        "last_qr_viewed_at",
+                    ))
+                    DryerPaymentLog.objects.create(
+                        dryer=dryer,
+                        package=package,
+                        amount=amount,
+                        duration_sec=added_sec,
+                        content=content,
+                        external_id=external_id,
+                    )
+            except IntegrityError:
+                existing = (
+                    DryerPaymentLog.objects.filter(external_id=external_id)
+                    .select_related("dryer")
+                    .first()
+                )
+                if existing:
+                    return JsonResponse({
+                        "success": True,
+                        "dryer": existing.dryer.dryer_id,
+                        "added_sec": 0,
+                        "duplicate": True,
+                        "remaining_seconds": existing.dryer.remaining_seconds,
+                    })
+                raise
+
+            return JsonResponse({
+                "success": True,
+                "dryer": dryer.dryer_id,
+                "package": package.name,
+                "added_sec": added_sec,
+                "command_id": command_id,
+            })
 
         return JsonResponse({"success": True, "message": "Ignored"})
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
@@ -721,12 +918,6 @@ def esp32_sync_api(request, bike_id):
                 "pending_command_id",
             ))
 
-        # Tự chữa lành nếu có pending_command nhưng thiếu command_id (tránh kẹt lệnh vĩnh viễn)
-        if bike.pending_command and not bike.pending_command_id:
-            bike.pending_command_id = uuid.uuid4().hex
-            if "pending_command_id" not in update_fields:
-                update_fields.append("pending_command_id")
-
         if batt_value is not None:
             bike.battery_volts = batt_value
             update_fields.append("battery_volts")
@@ -753,6 +944,29 @@ def esp32_sync_api(request, bike_id):
                     )
                 gps_updated = True
 
+        # Tự hủy lệnh QR_PING đã quá hạn (VD khách quét lúc xe ngủ đêm), xe đã thuê hoặc vừa ra ngoài vùng.
+        is_currently_rented = bool(bike.rental_end_time and bike.rental_end_time > now)
+        if bike.pending_command == "QR_PING":
+            ping_expired = (
+                bike.last_qr_ping_at is None
+                or (now - bike.last_qr_ping_at).total_seconds() > QR_PING_TTL_SECONDS
+            )
+            if is_currently_rented or not bike.geofence_inside or ping_expired:
+                bike.pending_command = ""
+                bike.pending_duration = 0
+                bike.pending_command_id = ""
+                update_fields.extend((
+                    "pending_command",
+                    "pending_duration",
+                    "pending_command_id",
+                ))
+
+        # Tự chữa lành nếu có pending_command nhưng thiếu command_id (tránh kẹt lệnh vĩnh viễn)
+        if bike.pending_command and not bike.pending_command_id:
+            bike.pending_command_id = uuid.uuid4().hex
+            if "pending_command_id" not in update_fields:
+                update_fields.append("pending_command_id")
+
         if update_fields:
             bike.save(update_fields=tuple(dict.fromkeys(update_fields)))
 
@@ -771,7 +985,7 @@ def esp32_sync_api(request, bike_id):
         last_qr_viewed_at = bike.last_qr_viewed_at
 
     power_cfg = PowerSavingConfig.get_active()
-    qr_boost_active = power_cfg.is_qr_boost_active(
+    qr_boost_active = (not is_rented) and power_cfg.is_qr_boost_active(
         last_qr_viewed_at, now=now
     )
     sync_interval = power_cfg.compute_sync_interval(
@@ -789,6 +1003,7 @@ def esp32_sync_api(request, bike_id):
         "command": cmd if cmd else "NONE",
         "duration": dur,
         "command_id": command_id,
+        "blink_count": QR_PING_BLINK_COUNT if cmd == "QR_PING" else 0,
         "remaining_seconds": remaining_seconds,
         "is_rented": is_rented,
         "light_enabled": light_enabled,
@@ -834,13 +1049,13 @@ def _decode_vietqr_data_url(qr_data_url):
 
 
 @lru_cache(maxsize=128)
-def _fetch_vietqr_png(bank_code, acq_id, account_no, account_name, clean_bike_id, amount):
+def _fetch_vietqr_png_with_info(bank_code, acq_id, account_no, account_name, transfer_content, amount):
     payload = json.dumps({
         "accountNo": account_no,
         "accountName": account_name,
         "acqId": acq_id,
         "amount": amount,
-        "addInfo": f"THUEXE {clean_bike_id}",
+        "addInfo": transfer_content,
         "format": "text",
         "template": "compact2",
     }).encode("utf-8")
@@ -858,6 +1073,17 @@ def _fetch_vietqr_png(bank_code, acq_id, account_no, account_name, clean_bike_id
     if result.get("code") != "00":
         raise RuntimeError(f"VietQR error: {result.get('desc')}")
     return _decode_vietqr_data_url(result["data"]["qrDataURL"])
+
+
+def _fetch_vietqr_png(bank_code, acq_id, account_no, account_name, clean_bike_id, amount):
+    return _fetch_vietqr_png_with_info(
+        bank_code,
+        acq_id,
+        account_no,
+        account_name,
+        f"THUEXE {clean_bike_id}",
+        amount,
+    )
 
 
 def bike_qr_image_api(request, bike_id):
@@ -897,6 +1123,205 @@ def bike_qr_image_api(request, bike_id):
     response = HttpResponse(image_bytes, content_type=content_type)
     response["Content-Disposition"] = (
         f'{disposition}; filename="VietQR_{clean_bike_id}_{amount}.{ext}"'
+    )
+    response["Cache-Control"] = "public, max-age=3600"
+    return response
+
+
+def rent_dryer_view(request, dryer_id):
+    dryer = _get_dryer(dryer_id)
+    if dryer is None:
+        return HttpResponse(
+            "<h2 style='text-align:center;margin-top:50px;'>"
+            "Máy sấy không tồn tại hoặc đã bị xóa."
+            "</h2>",
+            status=404,
+        )
+
+    if not dryer.is_active:
+        return HttpResponse(
+            "<h2 style='text-align:center;margin-top:50px;'>"
+            "Máy sấy đang tạm ngưng bảo trì. Vui lòng chọn máy khác!"
+            "</h2>"
+        )
+
+    if request.method == "GET":
+        now = timezone.now()
+        Dryer.objects.filter(pk=dryer.pk).update(last_qr_viewed_at=now)
+        dryer.last_qr_viewed_at = now
+
+    packages = list(
+        DryerPackage.objects.filter(is_active=True).order_by("sort_order", "duration_minutes", "id")
+    )
+    for pkg in packages:
+        pkg.price_formatted = f"{pkg.price:,}đ".replace(",", ".")
+
+    selected_package = None
+    raw_pkg_id = request.GET.get("pkg")
+    raw_amount = request.GET.get("amount")
+    if raw_pkg_id and str(raw_pkg_id).isdigit():
+        pkg_id = int(raw_pkg_id)
+        selected_package = next((p for p in packages if p.pk == pkg_id), None)
+    if selected_package is None and raw_amount and str(raw_amount).isdigit():
+        req_amount = int(raw_amount)
+        selected_package = next((p for p in packages if p.price == req_amount), None)
+    if selected_package is None and packages:
+        selected_package = packages[0]
+
+    clean_dryer_id = dryer.dryer_id.replace("_", "").upper()
+    transfer_content = f"SAYDO {clean_dryer_id}"
+    bank_config = BankAccountConfig.get_active()
+    bank_name = VIETQR_BANK_BINS.get(bank_config.bank_code, (bank_config.bank_code, 0))[0]
+    qr_ver = bank_config.qr_version()
+    selected_amount = selected_package.price if selected_package else 0
+    qr_url = f"/api/dryer/qr/{dryer.dryer_id}/?amount={selected_amount}&v={qr_ver}"
+    qr_download_url = f"/api/dryer/qr/{dryer.dryer_id}/?amount={selected_amount}&v={qr_ver}&download=1"
+
+    initial_rem_sec = dryer.remaining_seconds
+    total_power_minutes = 0
+    if selected_package:
+        extra_buffer = 0 if dryer.is_powered else int(dryer.power_buffer_minutes or 0)
+        total_power_minutes = selected_package.duration_minutes + extra_buffer
+
+    context = {
+        "dryer": dryer,
+        "packages": packages,
+        "selected_package": selected_package,
+        "clean_dryer_id": clean_dryer_id,
+        "transfer_content": transfer_content,
+        "bank_config": bank_config,
+        "bank_name": bank_name,
+        "qr_url": qr_url,
+        "qr_download_url": qr_download_url,
+        "status_url": f"/api/dryer/status/{dryer.dryer_id}/",
+        "initial_rem_sec": initial_rem_sec,
+        "total_power_minutes": total_power_minutes,
+    }
+    return render(request, "lottery/dryer_rent.html", context)
+
+
+def dryer_status_api(request, dryer_id):
+    dryer = _get_dryer(dryer_id)
+    if dryer is None:
+        return JsonResponse({"error": "Dryer not found"}, status=404)
+
+    remaining_seconds = dryer.remaining_seconds
+    is_powered = remaining_seconds > 0
+    return JsonResponse({
+        "is_powered": is_powered,
+        "is_active": dryer.is_active,
+        "remaining_minutes": max(1, remaining_seconds // 60) if is_powered else 0,
+        "remaining_seconds": remaining_seconds,
+        "esp32_confirmed": not bool(dryer.pending_command) and not bool(dryer.pending_command_id),
+    })
+
+
+@csrf_exempt
+def dryer_sync_api(request, dryer_id):
+    dryer = _get_dryer(dryer_id)
+    if dryer is None:
+        return JsonResponse({"error": "Dryer not found"}, status=404)
+
+    ack_id = request.GET.get("ack", "").strip()
+    with transaction.atomic():
+        dryer = Dryer.objects.select_for_update().get(pk=dryer.pk)
+        now = timezone.now()
+        dryer.last_seen_at = now
+        update_fields = ["last_seen_at"]
+
+        if ack_id and dryer.pending_command_id == ack_id:
+            dryer.pending_command = ""
+            dryer.pending_duration = 0
+            dryer.pending_command_id = ""
+            update_fields.extend((
+                "pending_command",
+                "pending_duration",
+                "pending_command_id",
+            ))
+
+        if dryer.pending_command and not dryer.pending_command_id:
+            dryer.pending_command_id = uuid.uuid4().hex
+            if "pending_command_id" not in update_fields:
+                update_fields.append("pending_command_id")
+
+        dryer.save(update_fields=tuple(dict.fromkeys(update_fields)))
+
+        cmd = dryer.pending_command
+        dur = dryer.pending_duration
+        command_id = dryer.pending_command_id
+        remaining_seconds = 0
+        if dryer.power_end_time and dryer.power_end_time > now:
+            remaining_seconds = max(1, int((dryer.power_end_time - now).total_seconds()))
+        is_powered = remaining_seconds > 0
+        last_qr_viewed_at = dryer.last_qr_viewed_at
+
+    qr_boost_active = bool(
+        (not is_powered)
+        and last_qr_viewed_at is not None
+        and 0 <= (now - last_qr_viewed_at).total_seconds() <= 240
+    )
+    if is_powered:
+        sync_interval = 10
+    elif qr_boost_active:
+        sync_interval = 5
+    else:
+        sync_interval = 20
+
+    return JsonResponse({
+        "command": cmd if cmd else "NONE",
+        "duration": dur,
+        "command_id": command_id,
+        "is_powered": is_powered,
+        "remaining_seconds": remaining_seconds,
+        "sync_interval": sync_interval,
+        "qr_boost_active": qr_boost_active,
+        "server_epoch": int(now.timestamp()),
+    })
+
+
+def dryer_qr_image_api(request, dryer_id):
+    dryer = _get_dryer(dryer_id)
+    if dryer is None:
+        return HttpResponse("Dryer not found", status=404)
+
+    active_packages = list(
+        DryerPackage.objects.filter(is_active=True).order_by("sort_order", "duration_minutes", "id")
+    )
+    if not active_packages:
+        return HttpResponse("No active dryer package", status=400)
+
+    valid_prices = {pkg.price for pkg in active_packages}
+    try:
+        requested_amount = int(request.GET.get("amount", active_packages[0].price))
+    except (TypeError, ValueError):
+        requested_amount = active_packages[0].price
+    amount = requested_amount if requested_amount in valid_prices else active_packages[0].price
+
+    clean_dryer_id = dryer.dryer_id.replace("_", "").upper()
+    transfer_content = f"SAYDO {clean_dryer_id}"
+    bank_config = BankAccountConfig.get_active()
+    try:
+        image_bytes, content_type = _fetch_vietqr_png_with_info(
+            bank_config.bank_code,
+            bank_config.acq_id,
+            bank_config.account_no,
+            bank_config.account_name,
+            transfer_content,
+            amount,
+        )
+    except Exception:
+        encoded_content = urllib.parse.quote(transfer_content)
+        encoded_name = urllib.parse.quote(bank_config.account_name)
+        return HttpResponseRedirect(
+            f"https://img.vietqr.io/image/{bank_config.bank_code}-{bank_config.account_no}-compact2.png"
+            f"?amount={amount}&addInfo={encoded_content}&accountName={encoded_name}"
+        )
+
+    ext = "jpg" if content_type == "image/jpeg" else "png"
+    disposition = "attachment" if request.GET.get("download") == "1" else "inline"
+    response = HttpResponse(image_bytes, content_type=content_type)
+    response["Content-Disposition"] = (
+        f'{disposition}; filename="VietQR_{clean_dryer_id}_{amount}.{ext}"'
     )
     response["Cache-Control"] = "public, max-age=3600"
     return response

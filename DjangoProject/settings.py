@@ -10,7 +10,9 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 import os
+import sys
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 import dj_database_url
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -18,17 +20,61 @@ import dj_database_url
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Load environment variables from a .env file if present
-load_dotenv()
+load_dotenv(BASE_DIR / '.env')
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-%nrz$hagvc1(j)-!@y77@dt5-9^+p)i(%x94#$llrrb1yu2dx9'
-
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = False
+DEBUG = os.environ.get('DEBUG', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
 
-ALLOWED_HOSTS = ['*']
+# SECURITY WARNING: keep the secret key used in production secret!
+def _is_weak_production_secret_key(key):
+    normalized = (key or '').strip()
+    lower = normalized.lower()
+    weak_tokens = (
+        'changeme',
+        'change-me',
+        'replace-with-',
+        'your-secret',
+        'secret-key',
+        'django-insecure-',
+    )
+    if len(normalized) < 50 or len(set(normalized)) < 5:
+        return True
+    if lower in ('secret', 'password', 'default', 'example', 'dummy', 'test'):
+        return True
+    return any(token in lower for token in weak_tokens)
+
+
+SECRET_KEY = os.environ.get('SECRET_KEY', '').strip()
+if not SECRET_KEY or (not DEBUG and 'test' not in sys.argv and _is_weak_production_secret_key(SECRET_KEY)):
+    if DEBUG or 'test' in sys.argv:
+        SECRET_KEY = SECRET_KEY or 'django-insecure-local-dev-and-test-only-change-in-production'
+    else:
+        raise ImproperlyConfigured(
+            'A strong random SECRET_KEY (>= 50 chars, >= 5 unique chars, non-placeholder) '
+            'environment variable is required when DEBUG is False.'
+        )
+
+_raw_allowed_hosts = os.environ.get(
+    'ALLOWED_HOSTS',
+    'www.tramsac.asia,tramsac.asia,localhost,127.0.0.1',
+)
+ALLOWED_HOSTS = [
+    host.strip() for host in _raw_allowed_hosts.split(',') if host.strip()
+]
+
+_raw_csrf_origins = os.environ.get(
+    'CSRF_TRUSTED_ORIGINS',
+    'https://www.tramsac.asia,https://tramsac.asia',
+)
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip() for origin in _raw_csrf_origins.split(',') if origin.strip()
+]
+
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
 
 
 # Application definition
@@ -144,3 +190,4 @@ AUTH_USER_MODEL = 'users.CustomUser'
 LOCALE_PATHS = [BASE_DIR / 'locale']
 GOOGLE_API_KEY = os.environ.get('GOOGLE_API_KEY')
 MAPBOX_ACCESS_TOKEN = os.environ.get("MAPBOX_ACCESS_TOKEN", "")
+SEPAY_API_KEY = os.environ.get("SEPAY_API_KEY", "").strip()

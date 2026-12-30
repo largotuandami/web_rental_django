@@ -7,7 +7,17 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.html import format_html
 from django.conf import settings
-from .models import BankAccountConfig, Bike, Geofence, GeofenceEvent, PaymentLog, PowerSavingConfig
+from .models import (
+    BankAccountConfig,
+    Bike,
+    Dryer,
+    DryerPackage,
+    DryerPaymentLog,
+    Geofence,
+    GeofenceEvent,
+    PaymentLog,
+    PowerSavingConfig,
+)
 
 MQTT_BROKER = "broker.emqx.io"
 MQTT_PORT = 1883
@@ -40,7 +50,7 @@ class BikeAdmin(admin.ModelAdmin):
         'daily_pin_remaining_display',
         'light_status', 'gps_location', 'is_active',
     )
-    readonly_fields = ('last_seen_at', 'last_gps_at', 'last_qr_viewed_at', 'updated_at')
+    readonly_fields = ('last_seen_at', 'last_gps_at', 'last_qr_viewed_at', 'last_qr_ping_at', 'updated_at')
     actions = [
         'unlock_5_mins', 'unlock_30_mins', 'lock_bikes_now',
         'reset_daily_rental_time',
@@ -202,7 +212,7 @@ class BikeAdmin(admin.ModelAdmin):
                 bike.light_enabled = (
                     bool(bike.light_enabled or auto_light) if was_rented else auto_light
                 )
-                bike.last_qr_viewed_at = timezone.now()
+                bike.last_qr_viewed_at = None
                 bike.save(update_fields=(
                     "pending_command",
                     "pending_duration",
@@ -500,3 +510,156 @@ class PowerSavingConfigAdmin(admin.ModelAdmin):
             "Đã ngưng áp dụng tất cả lịch ngủ đêm. Toàn bộ xe sẽ giữ trạng thái thức bình thường.",
             messages.WARNING,
         )
+
+
+@admin.register(Dryer)
+class DryerAdmin(admin.ModelAdmin):
+    list_display = (
+        "dryer_id",
+        "name",
+        "model_name",
+        "status_badge",
+        "connection_status",
+        "remaining_minutes_display",
+        "power_buffer_minutes",
+        "qr_page_link",
+        "is_active",
+    )
+    readonly_fields = ("last_seen_at", "last_qr_viewed_at", "updated_at")
+    actions = [
+        "power_on_test_5_mins",
+        "power_on_30_mins",
+        "power_on_60_mins",
+        "power_off_now",
+    ]
+
+    @admin.display(description="Trạng thái")
+    def status_badge(self, obj):
+        if not obj.is_active:
+            return format_html(
+                '<span style="color: gray; font-weight: bold;">{}</span>',
+                "Bảo trì",
+            )
+        if obj.is_powered:
+            return format_html(
+                '<span style="color: #198754; font-weight: bold;">{}</span>',
+                "⚡ Đang cấp điện",
+            )
+        return format_html(
+            '<span style="color: #0d6efd; font-weight: bold;">{}</span>',
+            "Sẵn sàng",
+        )
+
+    @admin.display(description="Kết nối mạch", ordering="last_seen_at")
+    def connection_status(self, obj):
+        if not obj.last_seen_at:
+            return format_html(
+                '<span style="color: #6c757d; font-weight: bold;">{}</span>',
+                "⚪ Chưa kết nối",
+            )
+        elapsed = max(0, int((timezone.now() - obj.last_seen_at).total_seconds()))
+        local_seen = timezone.localtime(obj.last_seen_at)
+        if elapsed <= 90:
+            return format_html(
+                '<span style="color: #28a745; font-weight: bold;" title="Đồng bộ lúc {}">🟢 Online ({})</span>',
+                local_seen.strftime("%H:%M:%S %d/%m"),
+                BikeAdmin._format_elapsed_vi(elapsed),
+            )
+        return format_html(
+            '<span style="color: #dc3545; font-weight: bold;" title="Lần đồng bộ cuối: {}">🔴 Mất kết nối ({})</span>',
+            local_seen.strftime("%H:%M:%S %d/%m"),
+            BikeAdmin._format_elapsed_vi(elapsed),
+        )
+
+    @admin.display(description="Thời gian còn lại")
+    def remaining_minutes_display(self, obj):
+        if obj.is_powered:
+            return f"Còn {obj.remaining_minutes} phút"
+        return "0 phút"
+
+    @admin.display(description="Trang QR khách")
+    def qr_page_link(self, obj):
+        return format_html(
+            '<a href="/say/{}/" target="_blank" rel="noopener">🔗 /say/{}/</a>',
+            obj.dryer_id,
+            obj.dryer_id,
+        )
+
+    def _queue_power_on(self, request, queryset, minutes, label, include_buffer=True):
+        for dryer_obj in queryset:
+            with transaction.atomic():
+                dryer = Dryer.objects.select_for_update().get(pk=dryer_obj.pk)
+                added_seconds = dryer.add_power_time(
+                    minutes * 60,
+                    include_buffer=include_buffer,
+                )
+                if dryer.pending_command == "POWER_ON":
+                    dryer.pending_duration += added_seconds
+                else:
+                    dryer.pending_duration = added_seconds
+                dryer.pending_command = "POWER_ON"
+                dryer.pending_command_id = uuid.uuid4().hex
+                dryer.last_qr_viewed_at = None
+                dryer.save(update_fields=(
+                    "pending_command",
+                    "pending_duration",
+                    "pending_command_id",
+                    "last_qr_viewed_at",
+                ))
+            self.message_user(
+                request,
+                f"Đã xếp lệnh BẬT ĐIỆN {label} ({added_seconds // 60} phút) cho {dryer.dryer_id}!",
+                messages.SUCCESS,
+            )
+
+    @admin.action(description="⚡ Bật điện test 5 phút")
+    def power_on_test_5_mins(self, request, queryset):
+        self._queue_power_on(request, queryset, 5, "test 5 phút", include_buffer=False)
+
+    @admin.action(description="⚡ Bật điện 30 phút (+ đệm) — Thu tiền mặt")
+    def power_on_30_mins(self, request, queryset):
+        self._queue_power_on(request, queryset, 30, "30 phút", include_buffer=True)
+
+    @admin.action(description="⚡ Bật điện 60 phút (+ đệm) — Thu tiền mặt")
+    def power_on_60_mins(self, request, queryset):
+        self._queue_power_on(request, queryset, 60, "60 phút", include_buffer=True)
+
+    @admin.action(description="🛑 NGẮT ĐIỆN KHẨN CẤP NGAY LẬP TỨC")
+    def power_off_now(self, request, queryset):
+        for dryer_obj in queryset:
+            with transaction.atomic():
+                dryer = Dryer.objects.select_for_update().get(pk=dryer_obj.pk)
+                dryer.pending_command = "POWER_OFF"
+                dryer.pending_duration = 0
+                dryer.pending_command_id = uuid.uuid4().hex
+                dryer.last_qr_viewed_at = timezone.now()
+                dryer.power_off_immediately()
+                dryer.save(update_fields=(
+                    "pending_command",
+                    "pending_duration",
+                    "pending_command_id",
+                    "last_qr_viewed_at",
+                ))
+            self.message_user(
+                request,
+                f"Đã phát lệnh NGẮT ĐIỆN KHẨN CẤP máy {dryer.dryer_id}!",
+                messages.WARNING,
+            )
+
+
+@admin.register(DryerPackage)
+class DryerPackageAdmin(admin.ModelAdmin):
+    list_display = ("name", "duration_minutes", "price_display", "description", "sort_order", "is_active")
+    list_editable = ("sort_order", "is_active")
+    list_filter = ("is_active",)
+
+    @admin.display(description="Giá tiền", ordering="price")
+    def price_display(self, obj):
+        return f"{obj.price:,}đ"
+
+
+@admin.register(DryerPaymentLog)
+class DryerPaymentLogAdmin(admin.ModelAdmin):
+    list_display = ("dryer", "package", "amount", "duration_sec", "external_id", "content", "created_at")
+    list_filter = ("dryer", "package", "created_at")
+    readonly_fields = ("dryer", "package", "amount", "duration_sec", "external_id", "content", "created_at")

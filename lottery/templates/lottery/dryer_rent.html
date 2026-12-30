@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ dryer.name }} ({{ dryer.dryer_id }})</title>
+    <style>
+        :root {
+            --bg: #eef4f8;
+            --card: #ffffff;
+            --text: #142230;
+            --muted: #5a6c7d;
+            --primary: #0b74de;
+            --primary-dark: #0759ad;
+            --primary-soft: #e8f3ff;
+            --accent: #0f9d8a;
+            --success: #168a4c;
+            --success-bg: #e7f7ee;
+            --warn-bg: #fff5db;
+            --warn-text: #8a5a00;
+            --danger: #d93025;
+            --danger-bg: #fdecea;
+            --border: #dce6ef;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            min-height: 100vh;
+            padding: 12px 10px 28px;
+            background: linear-gradient(180deg, #e5f0fa 0%, #f5f8fb 100%);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+        }
+        .card {
+            width: min(100%, 490px);
+            margin: 0 auto;
+            background: var(--card);
+            border-radius: 20px;
+            box-shadow: 0 10px 30px rgba(15, 42, 74, 0.10);
+            overflow: hidden;
+            border: 1px solid rgba(11, 116, 222, 0.10);
+        }
+        .hero {
+            background: linear-gradient(135deg, #0b66c3 0%, #0f8f8b 100%);
+            color: #fff;
+            padding: 20px 18px 18px;
+            text-align: center;
+        }
+        .model-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 12px;
+            border-radius: 999px;
+            background: rgba(255, 255, 255, 0.18);
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 0.2px;
+            margin-bottom: 10px;
+        }
+        .hero h1 {
+            margin: 0;
+            font-size: clamp(20px, 5vw, 24px);
+            line-height: 1.25;
+            font-weight: 700;
+        }
+        .hero-sub {
+            margin: 6px 0 0;
+            font-size: 13px;
+            opacity: 0.92;
+        }
+        .body {
+            padding: 18px 16px 22px;
+        }
+        .status-banner {
+            padding: 12px 14px;
+            border-radius: 12px;
+            font-size: 15px;
+            font-weight: 600;
+            line-height: 1.45;
+            text-align: center;
+            margin-bottom: 16px;
+        }
+        .status-ready {
+            background: var(--success-bg);
+            color: #136136;
+            border: 1px solid #b9e5cc;
+        }
+        .status-running {
+            background: var(--warn-bg);
+            color: var(--warn-text);
+            border: 1px solid #f4d88c;
+        }
+        .status-expired {
+            background: var(--danger-bg);
+            color: #8c1d18;
+            border: 1px solid #f5c2be;
+        }
+
+        .section-title {
+            margin: 0 0 10px;
+            font-size: 15px;
+            font-weight: 700;
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .section-title span.sub {
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--muted);
+        }
+
+        .packages {
+            display: grid;
+            gap: 10px;
+            margin-bottom: 18px;
+        }
+        .pkg-card {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 13px 14px;
+            border-radius: 14px;
+            border: 2px solid var(--border);
+            background: #fbfdff;
+            text-decoration: none;
+            color: var(--text);
+            transition: border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+        }
+        .pkg-card:hover {
+            border-color: #9ec7f3;
+            background: #f4f9ff;
+        }
+        .pkg-card.active {
+            border-color: var(--primary);
+            background: var(--primary-soft);
+            box-shadow: 0 4px 12px rgba(11, 116, 222, 0.12);
+        }
+        .pkg-left {
+            text-align: left;
+            flex: 1;
+        }
+        .pkg-name {
+            font-size: 16px;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .pkg-desc {
+            margin-top: 3px;
+            font-size: 12.5px;
+            color: var(--muted);
+            line-height: 1.35;
+        }
+        .pkg-price {
+            text-align: right;
+            white-space: nowrap;
+        }
+        .pkg-price strong {
+            display: block;
+            font-size: 17px;
+            color: var(--primary-dark);
+        }
+        .pkg-price small {
+            display: block;
+            font-size: 11.5px;
+            color: var(--accent);
+            font-weight: 600;
+            margin-top: 2px;
+        }
+
+        .qr-panel {
+            background: #f8fbfe;
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 16px 14px;
+            text-align: center;
+        }
+        .qr-image {
+            display: block;
+            width: min(100%, 270px);
+            margin: 0 auto;
+            border: 1px solid #264a85;
+            border-radius: 8px;
+            background: #fff;
+            user-select: none;
+            -webkit-user-select: none;
+            cursor: pointer;
+        }
+        .qr-actions {
+            margin-top: 12px;
+            display: flex;
+            justify-content: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .btn-download {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 9px 15px;
+            border-radius: 10px;
+            background: var(--primary);
+            color: #fff;
+            font-size: 14px;
+            font-weight: 600;
+            text-decoration: none;
+            border: none;
+            cursor: pointer;
+        }
+        .btn-download:hover { background: var(--primary-dark); }
+        .qr-hint {
+            margin: 8px 0 0;
+            font-size: 12.5px;
+            color: var(--muted);
+        }
+
+        .waiting-pill {
+            margin: 14px auto 0;
+            padding: 11px 12px;
+            border-radius: 12px;
+            background: #fff3f2;
+            border: 1px solid #f7cbc8;
+            color: #c5221f;
+            font-size: 15px;
+            font-weight: 700;
+            line-height: 1.4;
+        }
+        .waiting-pill small {
+            display: block;
+            margin-top: 3px;
+            color: #555;
+            font-size: 12.5px;
+            font-weight: 500;
+        }
+
+        .bank-info {
+            margin-top: 14px;
+            background: #fff;
+            border: 1px dashed #c2d4e6;
+            border-radius: 12px;
+            padding: 10px 12px;
+            text-align: left;
+            font-size: 13px;
+        }
+        .bank-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 5px 0;
+            border-bottom: 1px solid #eef3f8;
+        }
+        .bank-row:last-child { border-bottom: none; }
+        .bank-label { color: var(--muted); }
+        .bank-val {
+            font-weight: 700;
+            color: var(--text);
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .copy-btn {
+            padding: 3px 8px;
+            font-size: 11.5px;
+            border-radius: 6px;
+            border: 1px solid #c9d9ea;
+            background: #f2f7fc;
+            color: var(--primary-dark);
+            cursor: pointer;
+            font-weight: 600;
+        }
+        .copy-btn:active { transform: scale(0.96); }
+
+        .guide-box {
+            margin-top: 16px;
+            padding: 14px;
+            border-radius: 14px;
+            background: #f4f8fb;
+            border: 1px solid var(--border);
+            text-align: left;
+        }
+        .guide-box h3 {
+            margin: 0 0 10px;
+            font-size: 14.5px;
+            color: var(--text);
+        }
+        .guide-steps {
+            margin: 0;
+            padding: 0;
+            list-style: none;
+            display: grid;
+            gap: 8px;
+            font-size: 13.5px;
+            color: #2b3d4f;
+            line-height: 1.4;
+        }
+        .guide-steps li {
+            display: flex;
+            align-items: flex-start;
+            gap: 9px;
+        }
+        .step-num {
+            flex: 0 0 22px;
+            height: 22px;
+            border-radius: 50%;
+            background: var(--primary);
+            color: #fff;
+            font-size: 12px;
+            font-weight: 700;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            margin-top: 1px;
+        }
+
+        #success-box {
+            display: none;
+            background: var(--success-bg);
+            border: 2px solid #22a05b;
+            color: #134e2c;
+            padding: 20px 15px;
+            border-radius: 16px;
+            margin-bottom: 16px;
+            text-align: center;
+            animation: popIn 0.35s ease;
+        }
+        @keyframes popIn {
+            0% { transform: scale(0.92); opacity: 0; }
+            100% { transform: scale(1); opacity: 1; }
+        }
+        .timer-big {
+            font-size: 40px;
+            font-weight: 800;
+            color: var(--success);
+            margin: 8px 0 4px;
+            font-variant-numeric: tabular-nums;
+        }
+        .knob-callout {
+            margin: 14px 0 12px;
+            padding: 12px;
+            border-radius: 12px;
+            background: #ffffff;
+            border: 1px solid #b7e3c9;
+            text-align: left;
+            font-size: 13.5px;
+            line-height: 1.5;
+            color: #1c3526;
+        }
+        .knob-callout strong { color: #0b66c3; }
+        .btn-topup {
+            margin-top: 10px;
+            padding: 10px 16px;
+            background: var(--primary);
+            color: #fff;
+            border: none;
+            border-radius: 10px;
+            font-size: 14px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+        .btn-topup:hover { background: var(--primary-dark); }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <div class="hero">
+            <div class="model-badge">🌀 {{ dryer.model_name }}</div>
+            <h1>{{ dryer.name }}</h1>
+            <div class="hero-sub">
+                Mã máy: <strong>{{ dryer.dryer_id }}</strong>{% if dryer.location_note %} · {{ dryer.location_note }}{% endif %}
+            </div>
+        </div>
+
+        <div class="body">
+            {% if dryer.is_powered %}
+            <div id="status-banner" class="status-banner status-running">
+                ⚡ Máy đang được cấp điện (còn <span id="banner-mins">{{ dryer.remaining_minutes }}</span> phút).<br>
+                Quét mã bên dưới nếu bạn muốn MUA THÊM THỜI GIAN SẤY!
+            </div>
+            {% else %}
+            <div id="status-banner" class="status-banner status-ready">
+                ✅ Máy sấy đang sẵn sàng phục vụ!
+            </div>
+            {% endif %}
+
+            <!-- HỘP THÔNG BÁO BẬT ĐIỆN THÀNH CÔNG -->
+            <div id="success-box">
+                <div style="font-size: 44px; line-height: 1;">⚡</div>
+                <h2 style="margin: 8px 0 4px; font-size: 20px; color: #136136;">ĐÃ BẬT ĐIỆN MÁY SẤY THÀNH CÔNG!</h2>
+                <p id="esp-sync-msg" style="margin: 4px 0 0; font-size: 13.5px; color: #2b593c;">
+                    Hệ thống đã nhận thanh toán và cấp điện cho máy sấy.
+                </p>
+                <div class="timer-big" id="countdown-display">--:--</div>
+                <div style="font-size: 12.5px; color: #3a644a;">Thời gian cấp điện còn lại trước khi tự ngắt</div>
+
+                <div class="knob-callout">
+                    <div><strong>Thao tác ngay trên máy Toshiba TD-80SEV:</strong></div>
+                    <div>1. Bấm nút <strong>Nguồn (Power)</strong> trên bảng điều khiển.</div>
+                    <div>2. <strong>Xoay núm vặn</strong> chọn chế độ sấy mong muốn (Sấy nhanh 20p / 40p / 60p / Cotton / Sợi tổng hợp...).</div>
+                    <div>3. Bấm nút <strong>Khởi động (Start/Pause)</strong> để máy bắt đầu sấy.</div>
+                </div>
+
+                <button type="button" id="btn-show-qr" class="btn-topup"
+                        onclick="document.getElementById('qr-section').style.display='block'; this.style.display='none';">
+                    + Mua thêm thời gian sấy
+                </button>
+            </div>
+
+            <!-- KHU VỰC CHỌN GÓI & QUÉT MÃ VIETQR -->
+            <div id="qr-section">
+                <div class="section-title">
+                    <span>1. Chọn gói thời gian sấy</span>
+                    {% if dryer.power_buffer_minutes > 0 and not dryer.is_powered %}
+                    <span class="sub">+{{ dryer.power_buffer_minutes }}p đệm xoay núm</span>
+                    {% endif %}
+                </div>
+
+                {% if packages %}
+                <div class="packages">
+                    {% for pkg in packages %}
+                    <a class="pkg-card{% if selected_package and pkg.pk == selected_package.pk %} active{% endif %}"
+                       href="?pkg={{ pkg.pk }}">
+                        <div class="pkg-left">
+                            <div class="pkg-name">
+                                {% if selected_package and pkg.pk == selected_package.pk %}🔵{% else %}⚪{% endif %}
+                                {{ pkg.name }}
+                            </div>
+                            {% if pkg.description %}
+                            <div class="pkg-desc">{{ pkg.description }}</div>
+                            {% endif %}
+                        </div>
+                        <div class="pkg-price">
+                            <strong>{{ pkg.price_formatted }}</strong>
+                            <small>{{ pkg.duration_minutes }} phút sấy</small>
+                        </div>
+                    </a>
+                    {% endfor %}
+                </div>
+
+                <div class="section-title">
+                    <span>2. Quét mã VietQR để bật điện máy</span>
+                </div>
+
+                <div class="qr-panel">
+                    <img id="qr-image" class="qr-image" src="{{ qr_url }}" alt="Mã VietQR thanh toán máy sấy" />
+                    <div class="qr-actions">
+                        <a id="qr-download-btn" class="btn-download" href="{{ qr_download_url }}" download="VietQR_{{ clean_dryer_id }}_{{ selected_package.price }}.png">
+                            📥 Tải ảnh mã QR
+                        </a>
+                    </div>
+                    <p id="qr-save-status" class="qr-hint">Hoặc bấm giữ vào mã QR để lưu về điện thoại</p>
+
+                    <div class="waiting-pill">
+                        ⏳ Đang chờ thanh toán {{ selected_package.price_formatted }}...
+                        <small>
+                            Cấp điện {{ total_power_minutes }} phút
+                            {% if dryer.power_buffer_minutes > 0 and not dryer.is_powered %}
+                            ({{ selected_package.duration_minutes }}p sấy + {{ dryer.power_buffer_minutes }}p đệm chọn chế độ)
+                            {% endif %}
+                        </small>
+                    </div>
+
+                    <div class="bank-info">
+                        <div class="bank-row">
+                            <span class="bank-label">Ngân hàng</span>
+                            <span class="bank-val">{{ bank_name }} ({{ bank_config.bank_code }})</span>
+                        </div>
+                        <div class="bank-row">
+                            <span class="bank-label">Số tài khoản</span>
+                            <span class="bank-val">
+                                {{ bank_config.account_no }}
+                                <button type="button" class="copy-btn" data-copy="{{ bank_config.account_no }}" onclick="copyBtnText(this)">Sao chép</button>
+                            </span>
+                        </div>
+                        <div class="bank-row">
+                            <span class="bank-label">Chủ tài khoản</span>
+                            <span class="bank-val">{{ bank_config.account_name }}</span>
+                        </div>
+                        <div class="bank-row">
+                            <span class="bank-label">Số tiền</span>
+                            <span class="bank-val">
+                                {{ selected_package.price_formatted }}
+                                <button type="button" class="copy-btn" data-copy="{{ selected_package.price }}" onclick="copyBtnText(this)">Sao chép</button>
+                            </span>
+                        </div>
+                        <div class="bank-row">
+                            <span class="bank-label">Nội dung CK</span>
+                            <span class="bank-val">
+                                {{ transfer_content }}
+                                <button type="button" class="copy-btn" data-copy="{{ transfer_content }}" onclick="copyBtnText(this)">Sao chép</button>
+                            </span>
+                        </div>
+                    </div>
+                </div>
+                {% else %}
+                <div class="status-banner status-expired">
+                    ⚠️ Hiện chưa có gói sấy nào đang mở bán. Vui lòng liên hệ quản trị viên.
+                </div>
+                {% endif %}
+
+                <div class="guide-box">
+                    <h3>📖 Hướng dẫn sử dụng máy sấy Toshiba TD-80SEV</h3>
+                    <ul class="guide-steps">
+                        <li>
+                            <span class="step-num">1</span>
+                            <span>Cho quần áo đã vắt ráo nước vào lồng sấy (tối đa 7kg) và đóng kín cửa máy.</span>
+                        </li>
+                        <li>
+                            <span class="step-num">2</span>
+                            <span>Chọn gói thời gian phù hợp và quét mã VietQR chuyển khoản đúng số tiền.</span>
+                        </li>
+                        <li>
+                            <span class="step-num">3</span>
+                            <span>Sau 2–5 giây máy tự <strong>bật điện</strong> → bấm <strong>Nguồn</strong>, <strong>xoay núm chọn chế độ sấy</strong> trên máy rồi bấm <strong>Khởi động (Start)</strong>.</span>
+                        </li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let initialSec = {{ initial_rem_sec }};
+        let currentRemSec = initialSec;
+        let isPoweredTriggered = false;
+        const statusUrl = "{{ status_url }}";
+
+        function formatTime(sec) {
+            const h = Math.floor(sec / 3600);
+            const m = Math.floor((sec % 3600) / 60);
+            const s = sec % 60;
+            const mm = m < 10 ? "0" + m : "" + m;
+            const ss = s < 10 ? "0" + s : "" + s;
+            return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+        }
+
+        function copyBtnText(btn) {
+            const text = btn.dataset.copy || "";
+            if (!text || !navigator.clipboard) return;
+            navigator.clipboard.writeText(text).then(() => {
+                const old = btn.innerText;
+                btn.innerText = "Đã chép";
+                setTimeout(() => { btn.innerText = old; }, 1500);
+            }).catch(() => {});
+        }
+
+        function showExpiredMessage() {
+            isPoweredTriggered = false;
+            initialSec = 0;
+            document.getElementById("success-box").style.display = "none";
+            document.getElementById("qr-section").style.display = "block";
+            const topupBtn = document.getElementById("btn-show-qr");
+            if (topupBtn) topupBtn.style.display = "inline-block";
+
+            const banner = document.getElementById("status-banner");
+            banner.style.display = "block";
+            banner.className = "status-banner status-expired";
+            banner.innerHTML = "⏰ <b>ĐÃ HẾT THỜI GIAN & NGẮT ĐIỆN MÁY SẤY!</b><br>Vui lòng lấy quần áo hoặc quét mã bên dưới nếu muốn sấy thêm.";
+
+            if (navigator.vibrate) navigator.vibrate([300, 100, 300, 100, 300]);
+        }
+
+        // Bấm giữ mã QR để tải ảnh về điện thoại
+        (function setupQrLongPress() {
+            const qrImg = document.getElementById("qr-image");
+            const qrStatus = document.getElementById("qr-save-status");
+            const downloadBtn = document.getElementById("qr-download-btn");
+            if (!qrImg || !downloadBtn) return;
+
+            let pressTimer = null;
+            let startX = 0;
+            let startY = 0;
+
+            function cancelPress() {
+                if (pressTimer) {
+                    clearTimeout(pressTimer);
+                    pressTimer = null;
+                }
+            }
+
+            function triggerDownload() {
+                downloadBtn.click();
+                if (navigator.vibrate) navigator.vibrate(50);
+                if (qrStatus) {
+                    qrStatus.innerText = "✅ Đang tải ảnh mã QR về điện thoại...";
+                    setTimeout(() => {
+                        qrStatus.innerText = "Hoặc bấm giữ vào mã QR để lưu về điện thoại";
+                    }, 2500);
+                }
+            }
+
+            function startPress(x, y) {
+                cancelPress();
+                startX = x;
+                startY = y;
+                pressTimer = setTimeout(() => {
+                    pressTimer = null;
+                    triggerDownload();
+                }, 550);
+            }
+
+            qrImg.addEventListener("touchstart", (e) => {
+                if (e.touches.length === 1) startPress(e.touches[0].clientX, e.touches[0].clientY);
+            }, { passive: true });
+            qrImg.addEventListener("touchmove", (e) => {
+                if (!pressTimer || e.touches.length !== 1) return;
+                if (Math.abs(e.touches[0].clientX - startX) > 12 || Math.abs(e.touches[0].clientY - startY) > 12) {
+                    cancelPress();
+                }
+            }, { passive: true });
+            qrImg.addEventListener("touchend", cancelPress);
+            qrImg.addEventListener("touchcancel", cancelPress);
+            qrImg.addEventListener("mousedown", (e) => startPress(e.clientX, e.clientY));
+            qrImg.addEventListener("mouseup", cancelPress);
+            qrImg.addEventListener("mouseleave", cancelPress);
+        })();
+
+        // Đếm ngược từng giây
+        setInterval(() => {
+            if (currentRemSec > 0) {
+                currentRemSec--;
+                const timerEl = document.getElementById("countdown-display");
+                if (timerEl) {
+                    timerEl.innerText = formatTime(currentRemSec);
+                    timerEl.style.color = currentRemSec <= 300 ? "#d93025" : "#168a4c";
+                }
+                const bannerMins = document.getElementById("banner-mins");
+                if (bannerMins) {
+                    bannerMins.innerText = Math.max(1, Math.floor(currentRemSec / 60));
+                }
+                if (currentRemSec === 0 && isPoweredTriggered) {
+                    showExpiredMessage();
+                }
+            }
+        }, 1000);
+
+        // Đồng bộ trạng thái với Server mỗi 2 giây
+        setInterval(() => {
+            fetch(statusUrl)
+                .then(res => res.json())
+                .then(data => {
+                    if (data.is_powered && data.remaining_seconds > initialSec + 10) {
+                        currentRemSec = data.remaining_seconds;
+                        initialSec = data.remaining_seconds;
+
+                        document.getElementById("qr-section").style.display = "none";
+                        document.getElementById("status-banner").style.display = "none";
+                        document.getElementById("success-box").style.display = "block";
+                        document.getElementById("countdown-display").innerText = formatTime(currentRemSec);
+                        const topupBtn = document.getElementById("btn-show-qr");
+                        if (topupBtn) topupBtn.style.display = "inline-block";
+
+                        if (!isPoweredTriggered && navigator.vibrate) {
+                            navigator.vibrate([200, 100, 200]);
+                        }
+                        isPoweredTriggered = true;
+                    }
+
+                    if (isPoweredTriggered && !data.is_powered) {
+                        currentRemSec = 0;
+                        showExpiredMessage();
+                    }
+
+                    if (isPoweredTriggered) {
+                        const msgEl = document.getElementById("esp-sync-msg");
+                        if (data.esp32_confirmed) {
+                            msgEl.innerHTML = "✅ <b>Máy sấy đã được cấp điện!</b> Bạn có thể bấm Nguồn và xoay núm chọn chế độ ngay.";
+                        } else {
+                            msgEl.innerHTML = "⏳ Đang gửi tín hiệu bật điện xuống máy sấy (chờ 2–5 giây)...";
+                        }
+                    }
+                })
+                .catch(() => {});
+        }, 2000);
+    </script>
+</body>
+</html>
