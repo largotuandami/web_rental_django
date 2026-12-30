@@ -26,7 +26,8 @@ load_dotenv(BASE_DIR / '.env')
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.environ.get('DEBUG', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
+_raw_debug = os.environ.get('DEBUG') or os.environ.get('DJANGO_DEBUG') or 'False'
+DEBUG = _raw_debug.strip().lower() in ('1', 'true', 'yes', 'on')
 
 # SECURITY WARNING: keep the secret key used in production secret!
 def _is_weak_production_secret_key(key):
@@ -49,7 +50,9 @@ def _is_weak_production_secret_key(key):
 
 _is_test = 'test' in sys.argv
 _is_collectstatic = 'collectstatic' in sys.argv
-SECRET_KEY = os.environ.get('SECRET_KEY', '').strip()
+SECRET_KEY = (
+    os.environ.get('SECRET_KEY') or os.environ.get('DJANGO_SECRET_KEY') or ''
+).strip()
 if not SECRET_KEY or (
     not DEBUG
     and not _is_test
@@ -64,13 +67,17 @@ if not SECRET_KEY or (
             'environment variable is required when DEBUG is False.'
         )
 
-_raw_allowed_hosts = os.environ.get(
-    'ALLOWED_HOSTS',
-    'www.tramsac.asia,tramsac.asia,localhost,127.0.0.1',
+_default_allowed_hosts = 'www.tramsac.asia,tramsac.asia,localhost,127.0.0.1'
+_raw_allowed_hosts = ','.join(
+    part for part in (
+        os.environ.get('ALLOWED_HOSTS', ''),
+        os.environ.get('DJANGO_ALLOWED_HOSTS', ''),
+        _default_allowed_hosts,
+    ) if part
 )
-ALLOWED_HOSTS = [
+ALLOWED_HOSTS = list(dict.fromkeys(
     host.strip() for host in _raw_allowed_hosts.split(',') if host.strip()
-]
+))
 
 _raw_csrf_origins = os.environ.get(
     'CSRF_TRUSTED_ORIGINS',
